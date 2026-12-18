@@ -23,7 +23,10 @@ use winit::keyboard::{KeyCode, ModifiersState};
 use winit::platform::windows::WindowAttributesExtWindows;
 use winit::window::{Window, WindowAttributes};
 
-use crate::config::{AppConfig, HotkeySpec, ImageFormat, ThemeMode, vk_to_name};
+use crate::config::{
+    AppConfig, DELAY_CUSTOM_MAX_SECS, DELAY_CUSTOM_MIN_SECS, DelayPreset, HotkeySpec, ImageFormat,
+    ThemeMode, vk_to_name,
+};
 use crate::gpu::{GpuContext, GpuSurface};
 use crate::io::wic;
 use crate::pin::window::window_hwnd;
@@ -70,7 +73,11 @@ impl SettingsTab {
                 let c2 = 36.0 + (NudgeKeySlot::ALL.len() as f64) * row_h + 10.0;
                 c1 + 12.0 + c2
             }
-            Self::Capture => 36.0 + 5.0 * row_h + 10.0,
+            Self::Capture => {
+                let c1 = 36.0 + 6.0 * row_h + 10.0;
+                let c2 = 36.0 + 3.0 * row_h + 10.0;
+                c1 + 12.0 + c2
+            }
             Self::System => 36.0 + 3.0 * row_h + 10.0,
             Self::Help => 556.0,
         };
@@ -122,7 +129,12 @@ enum ControlAction {
     SetFormat(ImageFormat),
     SetTheme(ThemeMode),
     ToggleCaptureCursor,
+    ToggleHideCursorHints,
     ToggleAutoSave,
+    ToggleDelayEnabled,
+    SetDelayPreset(DelayPreset),
+    StepDelayCustom(i8),
+    EditDelayCustom,
     ToggleAutostart,
     ToggleAutostartAdmin,
     QualitySlider(UiRect),
@@ -135,6 +147,7 @@ pub struct SettingsWindow {
     pub active_tab: SettingsTab,
     pub mica_active: bool,
     pub dragging_slider: Option<UiRect>,
+    pub delay_input: Option<String>,
     pub notice: Option<String>,
     pub scroll_y: f32,
     content_height: f32,
@@ -183,6 +196,7 @@ impl SettingsWindow {
             active_tab,
             mica_active,
             dragging_slider: None,
+            delay_input: None,
             notice: None,
             scroll_y: 0.0,
             content_height: 0.0,
@@ -220,6 +234,22 @@ impl SettingsWindow {
         Ok(())
     }
 
+    pub fn commit_delay_input(&mut self, cfg: &mut AppConfig, tray: &TrayHotkeyHandle) -> bool {
+        let Some(raw) = self.delay_input.take() else {
+            return false;
+        };
+        let Ok(val) = raw.parse::<u16>() else {
+            return false;
+        };
+        let clamped = val.clamp(DELAY_CUSTOM_MIN_SECS as u16, DELAY_CUSTOM_MAX_SECS as u16) as u8;
+        if cfg.delay_custom_secs != clamped {
+            cfg.delay_custom_secs = clamped;
+            tray.update_delay_config(cfg.delay_enabled, cfg.delay_preset, cfg.delay_custom_secs);
+            return true;
+        }
+        false
+    }
+
     pub fn on_key_pressed(
         &mut self,
         code: KeyCode,
@@ -227,6 +257,29 @@ impl SettingsWindow {
         cfg: &mut AppConfig,
         tray: &TrayHotkeyHandle,
     ) -> bool {
+        if let Some(ref mut buf) = self.delay_input {
+            match code {
+                KeyCode::Escape => {
+                    self.delay_input = None;
+                    return false;
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter => {
+                    return self.commit_delay_input(cfg, tray);
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                    return false;
+                }
+                _ => {
+                    if let Some(d) = keycode_to_digit(code)
+                        && buf.len() < 2
+                    {
+                        buf.push(d);
+                    }
+                    return false;
+                }
+            }
+        }
         self.recorder.on_key_pressed(code, mods, cfg, tray)
     }
 
@@ -246,15 +299,20 @@ impl SettingsWindow {
             }
         }
 
+        let mut committed = false;
+        if !matches!(clicked, Some(ControlAction::EditDelayCustom)) {
+            committed = self.commit_delay_input(cfg, tray);
+        }
+
         let Some(action) = clicked else {
             if self.recorder.is_recording() {
                 self.recorder.cancel(cfg, tray);
             }
-            return false;
+            return committed;
         };
 
         self.notice = None;
-        match action {
+        let changed = match action {
             ControlAction::SwitchTab(tab) => {
                 if self.active_tab != tab {
                     if self.recorder.is_recording() {
@@ -324,9 +382,44 @@ impl SettingsWindow {
                 cfg.capture_cursor = !cfg.capture_cursor;
                 true
             }
+            ControlAction::ToggleHideCursorHints => {
+                cfg.hide_cursor_hints = !cfg.hide_cursor_hints;
+                true
+            }
             ControlAction::ToggleAutoSave => {
                 cfg.auto_save = !cfg.auto_save;
                 true
+            }
+            ControlAction::ToggleDelayEnabled => {
+                cfg.delay_enabled = !cfg.delay_enabled;
+                tray.update_delay_config(cfg.delay_enabled, cfg.delay_preset, cfg.delay_custom_secs);
+                true
+            }
+            ControlAction::SetDelayPreset(preset) => {
+                cfg.delay_preset = preset;
+                tray.update_delay_config(cfg.delay_enabled, cfg.delay_preset, cfg.delay_custom_secs);
+                true
+            }
+            ControlAction::StepDelayCustom(delta) => {
+                let next = (cfg.delay_custom_secs as i16 + delta as i16)
+                    .clamp(DELAY_CUSTOM_MIN_SECS as i16, DELAY_CUSTOM_MAX_SECS as i16)
+                    as u8;
+                if next != cfg.delay_custom_secs {
+                    cfg.delay_custom_secs = next;
+                    tray.update_delay_config(cfg.delay_enabled, cfg.delay_preset, cfg.delay_custom_secs);
+                    true
+                } else {
+                    false
+                }
+            }
+            ControlAction::EditDelayCustom => {
+                if self.recorder.is_recording() {
+                    self.recorder.cancel(cfg, tray);
+                }
+                if self.delay_input.is_none() {
+                    self.delay_input = Some(cfg.delay_custom_secs.to_string());
+                }
+                false
             }
             ControlAction::ToggleAutostart => {
                 let next = !cfg.autostart;
@@ -363,7 +456,8 @@ impl SettingsWindow {
                 update_quality_from_x(r, px, cfg);
                 true
             }
-        }
+        };
+        changed || committed
     }
 
     pub fn on_mouse_move(&mut self, px: f32, cfg: &mut AppConfig) -> bool {
@@ -485,7 +579,7 @@ impl SettingsWindow {
                 }
 
                 SettingsTab::Capture => {
-                    let out_card_h = draw_section(y, 5.0, "截图与保存")?;
+                    let out_card_h = draw_section(y, 6.0, "截图与保存")?;
                     let mut ry = y + 34.0 * s;
 
                     draw_row_label(ry, 90.0, "保存目录")?;
@@ -513,6 +607,7 @@ impl SettingsWindow {
 
                     for (label, on, act) in [
                         ("截图中包含鼠标指针", cfg.capture_cursor, ControlAction::ToggleCaptureCursor),
+                        ("不显示操作提示", cfg.hide_cursor_hints, ControlAction::ToggleHideCursorHints),
                         ("复制时自动存档", cfg.auto_save, ControlAction::ToggleAutoSave),
                     ] {
                         draw_row_label(ry, 200.0, label)?;
@@ -521,7 +616,58 @@ impl SettingsWindow {
                         self.hit_targets.push((r, act));
                         ry += row_h;
                     }
-                    y += out_card_h + 8.0 * s;
+                    y += out_card_h + 12.0 * s;
+
+                    let delay_card_h = draw_section(y, 3.0, "延迟截图")?;
+                    ry = y + 34.0 * s;
+
+                    draw_row_label(ry, 200.0, "开启延迟截图")?;
+                    let delay_tog_r = UiRect::new(pad + cw - tog_w - 14.0 * s, ry + 5.0 * s, tog_w, tog_h);
+                    draw_toggle(ctx, delay_tog_r, cfg.delay_enabled, &pal)?;
+                    self.hit_targets.push((delay_tog_r, ControlAction::ToggleDelayEnabled));
+                    ry += row_h;
+
+                    draw_row_label(ry, 120.0, "延迟档位")?;
+                    let p_w = 64.0 * s;
+                    for (i, (label, preset)) in [
+                        ("自定义", DelayPreset::Custom),
+                        ("5 秒", DelayPreset::Sec5),
+                        ("3 秒", DelayPreset::Sec3),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let r = UiRect::new(
+                            pad + cw - p_w - 14.0 * s - (i as f32) * (p_w + 6.0 * s),
+                            ry + 3.0 * s,
+                            p_w,
+                            26.0 * s,
+                        );
+                        draw_pill_button(gpu, ctx, r, label, cfg.delay_preset == preset, false, &pal, s)?;
+                        self.hit_targets.push((r, ControlAction::SetDelayPreset(preset)));
+                    }
+                    ry += row_h;
+
+                    draw_row_label(ry, 160.0, "自定义秒数（1–60秒）")?;
+                    let step_w = 28.0 * s;
+                    let val_w = 72.0 * s;
+                    let gap = 6.0 * s;
+                    let plus_r = UiRect::new(pad + cw - step_w - 14.0 * s, ry + 3.0 * s, step_w, 26.0 * s);
+                    let val_r = UiRect::new(plus_r.x - val_w - gap, ry + 3.0 * s, val_w, 26.0 * s);
+                    let minus_r = UiRect::new(val_r.x - step_w - gap, ry + 3.0 * s, step_w, 26.0 * s);
+                    let is_editing = self.delay_input.is_some();
+                    let val_label = match self.delay_input.as_deref() {
+                        Some(buf) => format!("{buf}|"),
+                        None => format!("{} 秒", cfg.delay_custom_secs),
+                    };
+                    draw_pill_button(gpu, ctx, minus_r, "-", false, false, &pal, s)?;
+                    draw_pill_button(gpu, ctx, val_r, &val_label, is_editing, false, &pal, s)?;
+                    draw_pill_button(gpu, ctx, plus_r, "+", false, false, &pal, s)?;
+                    self.hit_targets.push((minus_r, ControlAction::StepDelayCustom(-1)));
+                    self.hit_targets.push((val_r, ControlAction::EditDelayCustom));
+                    self.hit_targets.push((plus_r, ControlAction::StepDelayCustom(1)));
+
+                    y += delay_card_h + 8.0 * s;
                 }
 
                 SettingsTab::System => {
@@ -627,7 +773,7 @@ fn apply_window_icon(hwnd: HWND) {
         let Ok(hinst) = GetModuleHandleW(None) else {
             return;
         };
-        let res_id = PCWSTR(1usize as *const u16);
+        let res_id = PCWSTR(std::ptr::without_provenance(1));
         if let Ok(small) = LoadImageW(Some(hinst.into()), res_id, IMAGE_ICON, 16, 16, LR_SHARED) {
             let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small.0 as isize)));
         }
@@ -674,7 +820,23 @@ fn apply_mica_and_theme(hwnd: HWND, is_dark: bool) -> bool {
     }
 }
 
-fn resolve_is_dark(mode: ThemeMode) -> bool {
+fn keycode_to_digit(code: KeyCode) -> Option<char> {
+    match code {
+        KeyCode::Digit0 | KeyCode::Numpad0 => Some('0'),
+        KeyCode::Digit1 | KeyCode::Numpad1 => Some('1'),
+        KeyCode::Digit2 | KeyCode::Numpad2 => Some('2'),
+        KeyCode::Digit3 | KeyCode::Numpad3 => Some('3'),
+        KeyCode::Digit4 | KeyCode::Numpad4 => Some('4'),
+        KeyCode::Digit5 | KeyCode::Numpad5 => Some('5'),
+        KeyCode::Digit6 | KeyCode::Numpad6 => Some('6'),
+        KeyCode::Digit7 | KeyCode::Numpad7 => Some('7'),
+        KeyCode::Digit8 | KeyCode::Numpad8 => Some('8'),
+        KeyCode::Digit9 | KeyCode::Numpad9 => Some('9'),
+        _ => None,
+    }
+}
+
+pub fn resolve_is_dark(mode: ThemeMode) -> bool {
     match mode {
         ThemeMode::Dark => true,
         ThemeMode::Light => false,

@@ -1,12 +1,8 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteObject, GetDC, ReleaseDC,
-};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -17,9 +13,10 @@ use windows::Win32::UI::Shell::{
     NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, ChangeWindowMessageFilterEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
-    GetCursorPos, GetMessageW, HICON, ICONINFO, KillTimer, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
+    GetCursorPos, GetMessageW, HICON, IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadImageW,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
     MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SendMessageW, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
     TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
@@ -28,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCSTR, PCWSTR, w};
 use winit::event_loop::EventLoopProxy;
 
-use crate::config::{AppConfig, HotkeySpec, ThemeMode};
+use crate::config::{AppConfig, DelayPreset, HotkeySpec, ThemeMode};
 use crate::event::AppEvent;
 
 const TRAY_CLASS_NAME: PCWSTR = w!("SniptakTrayMsgWnd");
@@ -55,6 +52,10 @@ const CMD_RESTORE_CLOSED: usize = 1007;
 const CMD_SETTINGS: usize = 1008;
 const CMD_QUIT: usize = 1009;
 const CMD_RESTORE_CLICK_THROUGH: usize = 1010;
+const CMD_DELAY_OFF: usize = 1011;
+const CMD_DELAY_3S: usize = 1012;
+const CMD_DELAY_5S: usize = 1013;
+const CMD_DELAY_CUSTOM: usize = 1014;
 
 pub struct SingleInstanceGuard {
     _handle: HANDLE,
@@ -84,6 +85,9 @@ struct SharedTrayState {
     hidden_pins: AtomicUsize,
     click_through_pins: AtomicUsize,
     theme_mode: AtomicUsize,
+    delay_enabled: AtomicBool,
+    delay_preset: AtomicUsize,
+    delay_custom_secs: AtomicUsize,
     tray_icon_raw: isize,
     wm_taskbar_created: u32,
     tray_retry_left: AtomicUsize,
@@ -150,6 +154,14 @@ impl TrayHotkeyHandle {
         apply_win32_menu_theme(mode);
     }
 
+    pub fn update_delay_config(&self, enabled: bool, preset: DelayPreset, custom_secs: u8) {
+        if let Some(state) = TRAY_STATE.get() {
+            state.delay_enabled.store(enabled, Ordering::Relaxed);
+            state.delay_preset.store(delay_preset_to_usize(preset), Ordering::Relaxed);
+            state.delay_custom_secs.store(custom_secs as usize, Ordering::Relaxed);
+        }
+    }
+
     pub fn show_balloon(&self, title: &str, body: &str) {
         if let Some(state) = TRAY_STATE.get()
             && let Ok(mut slot) = state.balloon_payload.lock()
@@ -198,6 +210,9 @@ pub fn spawn_tray_hotkey_thread(
                     hidden_pins: AtomicUsize::new(0),
                     click_through_pins: AtomicUsize::new(0),
                     theme_mode: AtomicUsize::new(theme_mode_to_usize(initial_cfg.theme_mode)),
+                    delay_enabled: AtomicBool::new(initial_cfg.delay_enabled),
+                    delay_preset: AtomicUsize::new(delay_preset_to_usize(initial_cfg.delay_preset)),
+                    delay_custom_secs: AtomicUsize::new(initial_cfg.delay_custom_secs as usize),
                     tray_icon_raw: icon.0 as isize,
                     wm_taskbar_created,
                     tray_retry_left: AtomicUsize::new(60),
@@ -325,76 +340,21 @@ fn write_wide_slice(dst: &mut [u16], text: &str) {
     }
 }
 
-/// Generates a crisp 32x32 native HICON in memory (zero embedded image files).
+/// Loads the embedded 32x32 application icon (resource ID 1) generated at build time.
 unsafe fn create_tray_icon() -> HICON {
-    const SIZE: i32 = 32;
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: SIZE,
-            biHeight: -SIZE,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
     unsafe {
-        let hdc = GetDC(None);
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let hbm_color = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-            .unwrap_or_default();
-        let _ = ReleaseDC(None, hdc);
-
-        if !bits.is_null() {
-            let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (SIZE * SIZE) as usize);
-            for y in 0..SIZE {
-                for x in 0..SIZE {
-                    let dx = (x as f32) - 15.5;
-                    let dy = (y as f32) - 15.5;
-                    let in_box = dx.abs() <= 13.5 && dy.abs() <= 13.5;
-                    let corner = (dx.abs() - 9.5).max(0.0).hypot((dy.abs() - 9.5).max(0.0));
-                    let in_rounded = in_box && corner <= 4.0;
-
-                    let mut argb: u32 = 0x0000_0000;
-                    if in_rounded {
-                        // Deep slate-blue rounded badge
-                        argb = 0xFF00_78D4;
-                        // White viewfinder corners + center crosshair
-                        let on_frame = (x == 7 || x == 24) && (7..=12).contains(&y)
-                            || (x == 7 || x == 24) && (19..=24).contains(&y)
-                            || (y == 7 || y == 24) && (7..=12).contains(&x)
-                            || (y == 7 || y == 24) && (19..=24).contains(&x);
-                        let on_cross = ((x == 15 || x == 16) && (12..=19).contains(&y))
-                            || ((y == 15 || y == 16) && (12..=19).contains(&x));
-                        if on_frame || on_cross {
-                            argb = 0xFFFF_FFFF;
-                        }
-                    }
-                    pixels[(y * SIZE + x) as usize] = argb;
-                }
-            }
-        }
-
-        let hbm_mask = CreateBitmap(SIZE, SIZE, 1, 1, None);
-        let ii = ICONINFO {
-            fIcon: true.into(),
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: hbm_mask,
-            hbmColor: hbm_color,
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            return HICON::default();
         };
-        let icon = CreateIconIndirect(&ii).unwrap_or_default();
-        let _ = DeleteObject(hbm_color.into());
-        let _ = DeleteObject(hbm_mask.into());
-        icon
+        let res_id = PCWSTR(std::ptr::without_provenance(1));
+        LoadImageW(Some(hinst.into()), res_id, IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR)
+            .map(|h| HICON(h.0))
+            .unwrap_or_default()
     }
 }
 
 unsafe fn show_context_menu(hwnd: HWND) {
-    let (total_pins, hidden_pins, click_through_pins, theme_mode) = TRAY_STATE
+    let (total_pins, hidden_pins, click_through_pins, theme_mode, delay_enabled, delay_preset, delay_custom_secs) = TRAY_STATE
         .get()
         .map(|s| {
             (
@@ -402,9 +362,12 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 s.hidden_pins.load(Ordering::Relaxed),
                 s.click_through_pins.load(Ordering::Relaxed),
                 usize_to_theme_mode(s.theme_mode.load(Ordering::Relaxed)),
+                s.delay_enabled.load(Ordering::Relaxed),
+                usize_to_delay_preset(s.delay_preset.load(Ordering::Relaxed)),
+                s.delay_custom_secs.load(Ordering::Relaxed),
             )
         })
-        .unwrap_or((0, 0, 0, ThemeMode::System));
+        .unwrap_or((0, 0, 0, ThemeMode::System, false, DelayPreset::Sec3, 10));
 
     apply_win32_menu_theme(theme_mode);
 
@@ -414,6 +377,34 @@ unsafe fn show_context_menu(hwnd: HWND) {
         };
         let _ = AppendMenuW(menu, MF_STRING, CMD_CAPTURE, w!("立即截图"));
         let _ = AppendMenuW(menu, MF_STRING, CMD_REPEAT, w!("重复上次选区"));
+
+        if let Ok(delay_menu) = CreatePopupMenu() {
+            let off_flags = if !delay_enabled { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let s3_flags = if delay_enabled && delay_preset == DelayPreset::Sec3 { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let s5_flags = if delay_enabled && delay_preset == DelayPreset::Sec5 { MF_STRING | MF_CHECKED } else { MF_STRING };
+            let sc_flags = if delay_enabled && delay_preset == DelayPreset::Custom { MF_STRING | MF_CHECKED } else { MF_STRING };
+
+            let _ = AppendMenuW(delay_menu, off_flags, CMD_DELAY_OFF, w!("关闭"));
+            let _ = AppendMenuW(delay_menu, s3_flags, CMD_DELAY_3S, w!("3 秒"));
+            let _ = AppendMenuW(delay_menu, s5_flags, CMD_DELAY_5S, w!("5 秒"));
+            let custom_label = format!("自定义 ({delay_custom_secs}秒)");
+            let custom_wide: Vec<u16> = custom_label.encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = AppendMenuW(delay_menu, sc_flags, CMD_DELAY_CUSTOM, PCWSTR(custom_wide.as_ptr()));
+
+            let delay_title = if delay_enabled {
+                let secs = match delay_preset {
+                    DelayPreset::Sec3 => 3,
+                    DelayPreset::Sec5 => 5,
+                    DelayPreset::Custom => delay_custom_secs,
+                };
+                format!("延迟截图 ({secs}秒)")
+            } else {
+                "延迟截图 (关)".to_string()
+            };
+            let title_wide: Vec<u16> = delay_title.encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = AppendMenuW(menu, MF_POPUP, delay_menu.0 as usize, PCWSTR(title_wide.as_ptr()));
+        }
+
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, CMD_PIN_CLIPBOARD, w!("剪贴板直贴"));
 
@@ -523,6 +514,10 @@ unsafe extern "system" fn tray_wnd_proc(
             match wparam.0 & 0xFFFF {
                 CMD_CAPTURE => emit(AppEvent::StartCapture),
                 CMD_REPEAT => emit(AppEvent::RepeatLastCapture),
+                CMD_DELAY_OFF => emit(AppEvent::SetDelayConfig { enabled: false, preset: None }),
+                CMD_DELAY_3S => emit(AppEvent::SetDelayConfig { enabled: true, preset: Some(DelayPreset::Sec3) }),
+                CMD_DELAY_5S => emit(AppEvent::SetDelayConfig { enabled: true, preset: Some(DelayPreset::Sec5) }),
+                CMD_DELAY_CUSTOM => emit(AppEvent::SetDelayConfig { enabled: true, preset: Some(DelayPreset::Custom) }),
                 CMD_PIN_CLIPBOARD => emit(AppEvent::PinClipboard),
                 CMD_TOGGLE_PINS => emit(AppEvent::ToggleAllPins),
                 CMD_RESTORE_CLICK_THROUGH => emit(AppEvent::RestoreClickThroughPins),
@@ -591,6 +586,22 @@ fn usize_to_theme_mode(v: usize) -> ThemeMode {
         1 => ThemeMode::Light,
         2 => ThemeMode::Dark,
         _ => ThemeMode::System,
+    }
+}
+
+fn delay_preset_to_usize(preset: DelayPreset) -> usize {
+    match preset {
+        DelayPreset::Sec3 => 0,
+        DelayPreset::Sec5 => 1,
+        DelayPreset::Custom => 2,
+    }
+}
+
+fn usize_to_delay_preset(v: usize) -> DelayPreset {
+    match v {
+        1 => DelayPreset::Sec5,
+        2 => DelayPreset::Custom,
+        _ => DelayPreset::Sec3,
     }
 }
 

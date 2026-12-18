@@ -187,7 +187,7 @@ pub fn capture_all_monitors(gpu: &GpuContext) -> Result<DesktopCapture, String> 
     }
 
     // Try DXGI capture across outputs first; fill any missed monitor via GDI BitBlt.
-    let dxgi_map = dxgi::capture_outputs_dxgi(gpu);
+    let mut dxgi_outputs = dxgi::capture_outputs_dxgi(gpu);
 
     let mut monitors = Vec::with_capacity(descs.len());
     let mut min_x = i32::MAX;
@@ -201,8 +201,8 @@ pub fn capture_all_monitors(gpu: &GpuContext) -> Result<DesktopCapture, String> 
         max_x = max_x.max(desc.rect.right);
         max_y = max_y.max(desc.rect.bottom);
 
-        let bgra = if let Some(buf) = dxgi_map.get(&desc.device_name) {
-            buf.clone()
+        let bgra = if let Some(idx) = dxgi_outputs.iter().position(|(name, _)| name == &desc.device_name) {
+            dxgi_outputs.swap_remove(idx).1
         } else {
             gdi::capture_rect_gdi(desc.rect)?
         };

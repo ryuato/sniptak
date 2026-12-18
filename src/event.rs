@@ -1,4 +1,5 @@
 use crate::capture::detect::UiElementRect;
+use crate::config::DelayPreset;
 use crate::io::ocr::OcrWordBox;
 
 /// Events sent from background threads (tray/hotkey, countdown, UIA, idle timer)
@@ -7,6 +8,17 @@ use crate::io::ocr::OcrWordBox;
 pub enum AppEvent {
     StartCapture,
     RepeatLastCapture,
+    SetDelayConfig {
+        enabled: bool,
+        preset: Option<DelayPreset>,
+    },
+    CountdownTick {
+        gen_id: u64,
+        remaining: u8,
+    },
+    CountdownDone {
+        gen_id: u64,
+    },
     PinClipboard,
     ToggleAllPins,
     RestoreClickThroughPins,

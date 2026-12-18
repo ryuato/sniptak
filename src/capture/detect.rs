@@ -285,7 +285,21 @@ pub fn query_hover_candidates(
     }
     candidates.push(monitor_rect);
 
-    candidates.sort_by_key(|r| (r.width() as i64) * (r.height() as i64));
+    // Insertion sort is faster and much smaller than slice::sort for tiny hover candidate lists.
+    for i in 1..candidates.len() {
+        let key = candidates[i];
+        let key_area = (key.width() as i64) * (key.height() as i64);
+        let mut j = i;
+        while j > 0 {
+            let prev = candidates[j - 1];
+            if (prev.width() as i64) * (prev.height() as i64) <= key_area {
+                break;
+            }
+            candidates[j] = prev;
+            j -= 1;
+        }
+        candidates[j] = key;
+    }
     candidates.dedup();
     candidates
 }

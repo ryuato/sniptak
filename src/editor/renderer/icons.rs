@@ -15,6 +15,7 @@ use crate::gpu::GpuContext;
 
 use super::{ell, pt2, rect_f, rr, solid_brush};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_button_icon(
     gpu: &GpuContext,
     ctx: &ID2D1DeviceContext,
@@ -23,6 +24,7 @@ pub(super) fn draw_button_icon(
     cy: f32,
     active: bool,
     active_color: ColorRgba,
+    custom_color: Option<ColorRgba>,
     fg: &ID2D1SolidColorBrush,
     s: f32,
 ) -> Result<()> {
@@ -114,26 +116,19 @@ pub(super) fn draw_button_icon(
                 ctx.DrawLine(p(-1.5, -1.6), p(-1.3, 3.6), fg, 1.3 * s, &style);
                 ctx.DrawLine(p(1.5, -1.6), p(1.3, 3.6), fg, 1.3 * s, &style);
             }
-            ButtonIcon::Undo => {
-                stroke_path(gpu, ctx, &[p(-2.4, -5.6), p(-6.2, -2.2), p(-2.4, 1.2)], false, fg, sw, &style)?;
+            ButtonIcon::Undo | ButtonIcon::Redo => {
+                let d = if matches!(icon, ButtonIcon::Undo) { 1.0f32 } else { -1.0f32 };
+                stroke_path(gpu, ctx, &[p(-2.4 * d, -5.6), p(-6.2 * d, -2.2), p(-2.4 * d, 1.2)], false, fg, sw, &style)?;
                 let geo = gpu.d2d_factory.CreatePathGeometry()?;
                 let sink = geo.Open()?;
-                sink.BeginFigure(p(-5.8, -2.2), D2D1_FIGURE_BEGIN_HOLLOW);
-                sink.AddLine(p(1.6, -2.2));
-                sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(6.4, -2.2), point2: p(6.4, 5.2), point3: p(1.4, 5.2) });
-                sink.AddLine(p(-2.5, 5.2));
-                sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                sink.Close()?;
-                ctx.DrawGeometry(&geo, fg, sw, &style);
-            }
-            ButtonIcon::Redo => {
-                stroke_path(gpu, ctx, &[p(2.4, -5.6), p(6.2, -2.2), p(2.4, 1.2)], false, fg, sw, &style)?;
-                let geo = gpu.d2d_factory.CreatePathGeometry()?;
-                let sink = geo.Open()?;
-                sink.BeginFigure(p(5.8, -2.2), D2D1_FIGURE_BEGIN_HOLLOW);
-                sink.AddLine(p(-1.6, -2.2));
-                sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: p(-6.4, -2.2), point2: p(-6.4, 5.2), point3: p(-1.4, 5.2) });
-                sink.AddLine(p(2.5, 5.2));
+                sink.BeginFigure(p(-5.8 * d, -2.2), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddLine(p(1.6 * d, -2.2));
+                sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                    point1: p(6.4 * d, -2.2),
+                    point2: p(6.4 * d, 5.2),
+                    point3: p(1.4 * d, 5.2),
+                });
+                sink.AddLine(p(-2.5 * d, 5.2));
                 sink.EndFigure(D2D1_FIGURE_END_OPEN);
                 sink.Close()?;
                 ctx.DrawGeometry(&geo, fg, sw, &style);
@@ -184,12 +179,10 @@ pub(super) fn draw_button_icon(
                 )?;
             }
             ButtonIcon::Swatch(cidx) => {
-                let sw_b = ctx.CreateSolidColorBrush(&PALETTE[cidx % PALETTE.len()].to_d2d(), None)?;
-                let rad = 7.0 * s;
-                ctx.FillEllipse(&ell(cx, cy, rad, rad), &sw_b);
-                if active {
-                    ctx.DrawEllipse(&ell(cx, cy, rad + 2.0, rad + 2.0), fg, 1.5, None);
-                }
+                draw_swatch_icon(ctx, cx, cy, PALETTE[cidx % PALETTE.len()], active, fg, s)?;
+            }
+            ButtonIcon::CustomSwatch => {
+                draw_swatch_icon(ctx, cx, cy, custom_color.unwrap_or(active_color), active, fg, s)?;
             }
             ButtonIcon::DotSize(sidx) => {
                 const DOT_RADII: [f32; 3] = [3.2, 5.0, 7.2];
@@ -294,6 +287,28 @@ unsafe fn draw_mosaic_blur_icon(gpu: &GpuContext, ctx: &ID2D1DeviceContext, cx: 
         ctx.FillGeometry(&geo, &soft_fill, None);
         ctx.FillEllipse(&ell(cx, belly_y + 0.6 * s, 2.6 * s, 2.6 * s), &inner_glow);
         ctx.DrawGeometry(&geo, fg, 1.4 * s, None);
+    }
+    Ok(())
+}
+
+unsafe fn draw_swatch_icon(
+    ctx: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    color: ColorRgba,
+    active: bool,
+    fg: &ID2D1SolidColorBrush,
+    s: f32,
+) -> Result<()> {
+    let rad = 7.0 * s;
+    unsafe {
+        let sw_b = ctx.CreateSolidColorBrush(&color.to_d2d(), None)?;
+        let edge_b = solid_brush(ctx, 1.0, 1.0, 1.0, 0.28)?;
+        ctx.FillEllipse(&ell(cx, cy, rad, rad), &sw_b);
+        ctx.DrawEllipse(&ell(cx, cy, rad, rad), &edge_b, 1.0, None);
+        if active {
+            ctx.DrawEllipse(&ell(cx, cy, rad + 2.2 * s, rad + 2.2 * s), fg, 1.6 * s, None);
+        }
     }
     Ok(())
 }

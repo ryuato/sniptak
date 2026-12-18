@@ -144,7 +144,7 @@ pub fn rgba_to_hsv(col: ColorRgba) -> (f32, f32, f32) {
 
 /// All coordinates are stored in virtual-desktop absolute physical pixels so
 /// resizing the selection border afterwards never shifts annotations.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Annotation {
     Freehand {
         points: Vec<(f32, f32)>,
@@ -192,6 +192,7 @@ pub enum Annotation {
         text: String,
         color: ColorRgba,
         font_size: f32,
+        measured_size: Option<(f32, f32)>,
     },
     Mosaic {
         points: Vec<(f32, f32)>,
@@ -252,11 +253,8 @@ impl Annotation {
             Self::StepNumber { center, radius, .. } => {
                 (x - center.0).hypot(y - center.1) <= *radius + 4.0
             }
-            Self::Text { pos, text, font_size, .. } => {
-                let lines = text.lines().count().max(1) as f32;
-                let max_chars = text.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
-                let w = (max_chars * font_size * 0.7).max(40.0);
-                let h = (lines * font_size * 1.35).max(*font_size + 8.0);
+            Self::Text { pos, text, font_size, measured_size, .. } => {
+                let (w, h) = measured_size.unwrap_or_else(|| estimate_text_size(text, *font_size));
                 x >= pos.0 - 6.0 && x <= pos.0 + w + 6.0 && y >= pos.1 - 6.0 && y <= pos.1 + h + 6.0
             }
         }
@@ -301,11 +299,8 @@ impl Annotation {
                 center.0 + radius + 4.0,
                 center.1 + radius + 4.0,
             ),
-            Self::Text { pos, text, font_size, .. } => {
-                let lines = text.lines().count().max(1) as f32;
-                let max_chars = text.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
-                let w = (max_chars * font_size * 0.72).max(40.0);
-                let h = (lines * font_size * 1.35).max(*font_size + 8.0);
+            Self::Text { pos, text, font_size, measured_size, .. } => {
+                let (w, h) = measured_size.unwrap_or_else(|| estimate_text_size(text, *font_size));
                 (pos.0 - 4.0, pos.1 - 4.0, pos.0 + w + 4.0, pos.1 + h + 4.0)
             }
         }
@@ -479,6 +474,7 @@ pub struct ActiveTextEdit {
     pub preedit: String,
     pub color: ColorRgba,
     pub font_size: f32,
+    pub editing_index: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -503,6 +499,7 @@ pub struct AnnotationStore {
     pub active_tool: ToolKind,
     pub active_color_idx: Option<usize>,
     pub active_color: ColorRgba,
+    pub custom_color: Option<ColorRgba>,
     pub picker_hsv: (f32, f32, f32),
     pub color_picker_open: bool,
     pub active_size_idx: Option<usize>,
@@ -527,6 +524,7 @@ impl Default for AnnotationStore {
             active_tool: ToolKind::None,
             active_color_idx: Some(0),
             active_color: initial_color,
+            custom_color: None,
             picker_hsv: rgba_to_hsv(initial_color),
             color_picker_open: false,
             active_size_idx: Some(1),
@@ -604,8 +602,18 @@ impl AnnotationStore {
 
     pub fn set_hsv_color(&mut self, h: f32, s: f32, v: f32) {
         self.picker_hsv = (h.clamp(0.0, 360.0), s.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
-        self.active_color = hsv_to_rgba(self.picker_hsv.0, self.picker_hsv.1, self.picker_hsv.2);
+        let color = hsv_to_rgba(self.picker_hsv.0, self.picker_hsv.1, self.picker_hsv.2);
+        self.active_color = color;
+        self.custom_color = Some(color);
         self.active_color_idx = None;
+    }
+
+    pub fn select_custom_color(&mut self) {
+        if let Some(color) = self.custom_color {
+            self.active_color_idx = None;
+            self.active_color = color;
+            self.picker_hsv = rgba_to_hsv(color);
+        }
     }
 
     pub fn push_add(&mut self, item: Annotation) {
@@ -626,7 +634,9 @@ impl AnnotationStore {
     }
 
     pub fn commit_replace(&mut self, idx: usize, old: Annotation) {
-        if let Some(cur) = self.items.get(idx).cloned() {
+        if let Some(cur) = self.items.get(idx).cloned()
+            && cur != old
+        {
             self.undo_stack.push(UndoAction::Replace {
                 index: idx,
                 old,
@@ -683,15 +693,18 @@ impl AnnotationStore {
         true
     }
 
-    pub fn commit_active_polyline(&mut self) {
+    pub fn commit_active_polyline(&mut self, include_preview: bool) {
         if let Some(Annotation::Polyline { mut points, color, width }) = self.draft.take() {
-            // Drop trailing live-preview cursor point
-            if points.len() > 2 {
+            if include_preview {
+                if points.len() >= 2 {
+                    let a = points[points.len() - 2];
+                    let b = points[points.len() - 1];
+                    if (a.0 - b.0).hypot(a.1 - b.1) < 2.0 {
+                        points.pop();
+                    }
+                }
+            } else {
                 points.pop();
-            } else if points.len() == 2
-                && (points[0].0 - points[1].0).hypot(points[0].1 - points[1].1) < 2.0
-            {
-                return;
             }
             if points.len() >= 2 {
                 self.push_add(Annotation::Polyline { points, color, width });
@@ -700,16 +713,41 @@ impl AnnotationStore {
     }
 
     pub fn commit_active_text(&mut self) {
-        if let Some(edit) = self.active_text.take() {
-            let full = format!("{}{}", edit.committed, edit.preedit);
-            if !full.trim().is_empty() {
-                self.push_add(Annotation::Text {
+        let Some(edit) = self.active_text.take() else {
+            return;
+        };
+        let full = format!("{}{}", edit.committed, edit.preedit);
+        if let Some(idx) = edit.editing_index {
+            if full.trim().is_empty() {
+                self.remove_at(idx);
+            } else if let Some(old) = self.items.get(idx).cloned() {
+                let preserved_size = match &old {
+                    Annotation::Text { text, font_size, measured_size, .. }
+                        if *text == full && (*font_size - edit.font_size).abs() < f32::EPSILON =>
+                    {
+                        *measured_size
+                    }
+                    _ => None,
+                };
+                self.items[idx] = Annotation::Text {
                     pos: edit.pos,
                     text: full,
                     color: edit.color,
                     font_size: edit.font_size,
-                });
+                    measured_size: preserved_size,
+                };
+                self.commit_replace(idx, old);
             }
+            return;
+        }
+        if !full.trim().is_empty() {
+            self.push_add(Annotation::Text {
+                pos: edit.pos,
+                text: full,
+                color: edit.color,
+                font_size: edit.font_size,
+                measured_size: None,
+            });
         }
     }
 
@@ -728,5 +766,147 @@ impl AnnotationStore {
             self.items[idx].set_color(color);
             self.commit_replace(idx, old);
         }
+    }
+}
+
+fn estimate_text_size(text: &str, font_size: f32) -> (f32, f32) {
+    let lines = text.split('\n').count().max(1) as f32;
+    let max_units = text
+        .split('\n')
+        .map(|l| {
+            l.trim_end_matches('\r')
+                .chars()
+                .map(|c| if c.is_ascii() { 0.62 } else { 1.05 })
+                .sum::<f32>()
+        })
+        .fold(0.0f32, f32::max);
+    let w = (max_units * font_size).max(font_size * 0.8);
+    let h = (lines * font_size * 1.35).max(font_size + 4.0);
+    (w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_text(text: &str) -> Annotation {
+        Annotation::Text {
+            pos: (100.0, 200.0),
+            text: text.to_string(),
+            color: PALETTE[0],
+            font_size: 24.0,
+            measured_size: None,
+        }
+    }
+
+    #[test]
+    fn reedit_existing_text_replaces_in_place_and_supports_undo_redo() {
+        let mut store = AnnotationStore::default();
+        store.push_add(sample_text("hello"));
+        assert_eq!(store.items.len(), 1);
+        assert_eq!(store.undo_stack.len(), 1);
+
+        store.active_text = Some(ActiveTextEdit {
+            pos: (100.0, 200.0),
+            committed: "hello world".to_string(),
+            preedit: String::new(),
+            color: PALETTE[0],
+            font_size: 24.0,
+            editing_index: Some(0),
+        });
+        store.commit_active_text();
+
+        assert_eq!(store.items.len(), 1);
+        assert_eq!(store.items[0], sample_text("hello world"));
+        assert_eq!(store.undo_stack.len(), 2);
+
+        assert!(store.undo());
+        assert_eq!(store.items[0], sample_text("hello"));
+
+        assert!(store.redo());
+        assert_eq!(store.items[0], sample_text("hello world"));
+    }
+
+    #[test]
+    fn commit_polyline_right_click_cancels_last_segment_and_enter_keeps_it() {
+        let mut store = AnnotationStore::default();
+        store.draft = Some(Annotation::Polyline {
+            points: vec![(0.0, 0.0), (50.0, 0.0), (80.0, 40.0)],
+            color: PALETTE[0],
+            width: 3.0,
+        });
+        store.commit_active_polyline(false);
+        assert_eq!(
+            store.items,
+            vec![Annotation::Polyline {
+                points: vec![(0.0, 0.0), (50.0, 0.0)],
+                color: PALETTE[0],
+                width: 3.0,
+            }]
+        );
+
+        store.draft = Some(Annotation::Polyline {
+            points: vec![(0.0, 0.0), (50.0, 0.0)],
+            color: PALETTE[0],
+            width: 3.0,
+        });
+        store.commit_active_polyline(false);
+        assert_eq!(store.items.len(), 1);
+
+        store.draft = Some(Annotation::Polyline {
+            points: vec![(0.0, 0.0), (50.0, 0.0), (80.0, 40.0)],
+            color: PALETTE[0],
+            width: 3.0,
+        });
+        store.commit_active_polyline(true);
+        assert_eq!(
+            store.items.last(),
+            Some(&Annotation::Polyline {
+                points: vec![(0.0, 0.0), (50.0, 0.0), (80.0, 40.0)],
+                color: PALETTE[0],
+                width: 3.0,
+            })
+        );
+    }
+
+    #[test]
+    fn reedit_unchanged_text_does_not_push_undo() {
+        let mut store = AnnotationStore::default();
+        store.push_add(sample_text("same"));
+        assert_eq!(store.undo_stack.len(), 1);
+
+        store.active_text = Some(ActiveTextEdit {
+            pos: (100.0, 200.0),
+            committed: "same".to_string(),
+            preedit: String::new(),
+            color: PALETTE[0],
+            font_size: 24.0,
+            editing_index: Some(0),
+        });
+        store.commit_active_text();
+
+        assert_eq!(store.items.len(), 1);
+        assert_eq!(store.undo_stack.len(), 1);
+    }
+
+    #[test]
+    fn reedit_cleared_text_removes_annotation_and_can_undo() {
+        let mut store = AnnotationStore::default();
+        store.push_add(sample_text("remove me"));
+
+        store.active_text = Some(ActiveTextEdit {
+            pos: (100.0, 200.0),
+            committed: "   ".to_string(),
+            preedit: String::new(),
+            color: PALETTE[0],
+            font_size: 24.0,
+            editing_index: Some(0),
+        });
+        store.commit_active_text();
+
+        assert!(store.items.is_empty());
+        assert!(store.undo());
+        assert_eq!(store.items.len(), 1);
+        assert_eq!(store.items[0], sample_text("remove me"));
     }
 }

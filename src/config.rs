@@ -114,6 +114,35 @@ impl MosaicStyle {
     }
 }
 
+pub const DELAY_CUSTOM_MIN_SECS: u8 = 1;
+pub const DELAY_CUSTOM_MAX_SECS: u8 = 60;
+pub const DELAY_CUSTOM_DEFAULT_SECS: u8 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelayPreset {
+    Sec3,
+    Sec5,
+    Custom,
+}
+
+impl DelayPreset {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Sec3 => "3s",
+            Self::Sec5 => "5s",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "5s" | "5" => Self::Sec5,
+            "custom" => Self::Custom,
+            _ => Self::Sec3,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub hotkey_capture: HotkeySpec,
@@ -130,6 +159,10 @@ pub struct AppConfig {
     pub naming_rule: String,
     pub auto_save: bool,
     pub capture_cursor: bool,
+    pub hide_cursor_hints: bool,
+    pub delay_enabled: bool,
+    pub delay_preset: DelayPreset,
+    pub delay_custom_secs: u8,
     pub theme_mode: ThemeMode,
     pub mosaic_style: MosaicStyle,
     pub autostart: bool,
@@ -153,6 +186,10 @@ impl Default for AppConfig {
             naming_rule: "sniptak_{yyyy}{MM}{dd}_{HH}{mm}{ss}".to_string(),
             auto_save: false,
             capture_cursor: false,
+            hide_cursor_hints: true,
+            delay_enabled: false,
+            delay_preset: DelayPreset::Sec3,
+            delay_custom_secs: DELAY_CUSTOM_DEFAULT_SECS,
             theme_mode: ThemeMode::System,
             mosaic_style: MosaicStyle::Pixelate,
             autostart: false,
@@ -230,6 +267,14 @@ impl AppConfig {
                 ("general", "naming_rule") if !val.is_empty() => self.naming_rule = val.to_string(),
                 ("general", "auto_save") => self.auto_save = parse_bool(val),
                 ("general", "capture_cursor") => self.capture_cursor = parse_bool(val),
+                ("general", "hide_cursor_hints") => self.hide_cursor_hints = parse_bool(val),
+                ("general", "delay_enabled") => self.delay_enabled = parse_bool(val),
+                ("general", "delay_preset") => self.delay_preset = DelayPreset::parse(val),
+                ("general", "delay_custom_secs") => {
+                    if let Ok(sec) = val.parse::<u8>() {
+                        self.delay_custom_secs = sec.clamp(DELAY_CUSTOM_MIN_SECS, DELAY_CUSTOM_MAX_SECS);
+                    }
+                }
                 ("general", "theme_mode") => self.theme_mode = ThemeMode::parse(val),
                 ("general", "mosaic_style") => self.mosaic_style = MosaicStyle::parse(val),
                 ("general", "autostart") => self.autostart = parse_bool(val),
@@ -244,29 +289,66 @@ impl AppConfig {
             "[hotkeys]\r\ncapture={}\r\npin_clipboard={}\r\ntoggle_pins={}\r\nrepeat_capture={}\r\n\r\n\
              [nudge]\r\nup={}\r\ndown={}\r\nleft={}\r\nright={}\r\n\r\n\
              [general]\r\nsave_dir={}\r\nimage_format={}\r\njpeg_quality={}\r\nnaming_rule={}\r\n\
-             auto_save={}\r\ncapture_cursor={}\r\ntheme_mode={}\r\nmosaic_style={}\r\n\
+             auto_save={}\r\ncapture_cursor={}\r\nhide_cursor_hints={}\r\ndelay_enabled={}\r\ndelay_preset={}\r\ndelay_custom_secs={}\r\ntheme_mode={}\r\nmosaic_style={}\r\n\
              autostart={}\r\nautostart_admin={}\r\n",
             self.hotkey_capture.serialize(), self.hotkey_pin_clipboard.serialize(),
             self.hotkey_toggle_pins.serialize(), self.hotkey_repeat_capture.serialize(),
             self.nudge_up_vk, self.nudge_down_vk, self.nudge_left_vk, self.nudge_right_vk,
             self.save_dir.to_string_lossy(), self.image_format.as_str(), self.jpeg_quality,
-            self.naming_rule, self.auto_save, self.capture_cursor, self.theme_mode.as_str(),
-            self.mosaic_style.as_str(), self.autostart, self.autostart_admin,
+            self.naming_rule, self.auto_save, self.capture_cursor, self.hide_cursor_hints,
+            self.delay_enabled, self.delay_preset.as_str(), self.delay_custom_secs,
+            self.theme_mode.as_str(), self.mosaic_style.as_str(), self.autostart,
+            self.autostart_admin,
         )
     }
 
+    pub fn selected_delay_secs(&self) -> u8 {
+        match self.delay_preset {
+            DelayPreset::Sec3 => 3,
+            DelayPreset::Sec5 => 5,
+            DelayPreset::Custom => self.delay_custom_secs.clamp(DELAY_CUSTOM_MIN_SECS, DELAY_CUSTOM_MAX_SECS),
+        }
+    }
+
+    pub fn effective_delay_secs(&self) -> u8 {
+        if self.delay_enabled {
+            self.selected_delay_secs()
+        } else {
+            0
+        }
+    }
+
     pub fn format_filename(&self) -> String {
+        use std::fmt::Write;
         use windows::Win32::System::SystemInformation::GetLocalTime;
         let st = unsafe { GetLocalTime() };
-        let base = self
-            .naming_rule
-            .replace("{yyyy}", &format!("{:04}", st.wYear))
-            .replace("{MM}", &format!("{:02}", st.wMonth))
-            .replace("{dd}", &format!("{:02}", st.wDay))
-            .replace("{HH}", &format!("{:02}", st.wHour))
-            .replace("{mm}", &format!("{:02}", st.wMinute))
-            .replace("{ss}", &format!("{:02}", st.wSecond));
-        format!("{base}.{}", self.image_format.as_str())
+        let mut out = String::with_capacity(self.naming_rule.len() + 16);
+        let mut rest = self.naming_rule.as_str();
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix("{yyyy}") {
+                let _ = write!(out, "{:04}", st.wYear);
+                rest = after;
+            } else if let Some((val, after)) = [
+                ("{MM}", st.wMonth),
+                ("{dd}", st.wDay),
+                ("{HH}", st.wHour),
+                ("{mm}", st.wMinute),
+                ("{ss}", st.wSecond),
+            ]
+            .into_iter()
+            .find_map(|(tok, v)| rest.strip_prefix(tok).map(|a| (v, a)))
+            {
+                let _ = write!(out, "{val:02}");
+                rest = after;
+            } else {
+                let ch = rest.chars().next().unwrap();
+                out.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        out.push('.');
+        out.push_str(self.image_format.as_str());
+        out
     }
 }
 

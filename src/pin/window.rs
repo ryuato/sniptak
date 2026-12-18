@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, POINT};
@@ -59,6 +60,7 @@ pub struct PinWindow {
     pub thumbnail_mode: bool,
     pub pre_thumb_scale: f32,
     pub hidden_by_boss: bool,
+    pub last_click: Option<Instant>,
 }
 
 impl PinWindow {
@@ -124,6 +126,7 @@ impl PinWindow {
             thumbnail_mode: false,
             pre_thumb_scale: 1.0,
             hidden_by_boss: false,
+            last_click: None,
         };
         let _ = pin.render(gpu);
         pin.window.set_visible(true);

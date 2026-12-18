@@ -6,7 +6,7 @@ use windows::core::Result;
 
 use crate::capture::PhysRect;
 use crate::editor::annotation::{AnnotationStore, hsv_to_rgba};
-use crate::editor::toolbar::{ColorPickerLayout, ToolbarLayout};
+use crate::editor::toolbar::{ButtonIcon, ColorPickerLayout, ToolbarLayout};
 use crate::gpu::GpuContext;
 
 use super::{
@@ -45,16 +45,28 @@ pub(super) fn draw_toolbar(
         for (idx, btn) in tb.buttons.iter().enumerate() {
             let r = phys_to_d2d(btn.rect);
             let brr = rr(r, 5.0 * s);
+            let is_swatch = matches!(btn.icon, ButtonIcon::Swatch(_) | ButtonIcon::CustomSwatch);
             if btn.accent {
                 ctx.FillRoundedRectangle(&brr, &accent_bg);
-            } else if btn.active {
+            } else if btn.active && !is_swatch {
                 ctx.FillRoundedRectangle(&brr, &active_bg);
             } else if hovered_idx == Some(idx) {
                 ctx.FillRoundedRectangle(&brr, &hover_bg);
             }
 
             let (cx, cy) = ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5);
-            icons::draw_button_icon(gpu, ctx, btn.icon, cx, cy, btn.active, store.active_color, &fg, s)?;
+            icons::draw_button_icon(
+                gpu,
+                ctx,
+                btn.icon,
+                cx,
+                cy,
+                btn.active,
+                store.active_color,
+                store.custom_color,
+                &fg,
+                s,
+            )?;
         }
 
         if let Some(sl) = tb.size_slider {
@@ -81,20 +93,78 @@ pub(super) fn draw_toolbar(
             && let Some(btn) = tb.buttons.get(hidx)
             && !btn.tooltip.is_empty()
         {
-            let tip_fmt = create_text_format(gpu, "Microsoft YaHei UI", 11.5 * s, false, true)?;
-            let char_units: f32 = btn.tooltip.chars().map(|c| if c.is_ascii() { 0.62 } else { 1.05 }).sum();
-            let (tip_w, tip_h) = ((char_units * 11.5 * s + 18.0 * s).max(46.0 * s), 24.0 * s);
+            let (tip_w, tip_h) = measure_tooltip_size(btn.tooltip, s);
             let cx = (btn.rect.left + btn.rect.right) as f32 * 0.5;
             let tx = (cx - tip_w * 0.5).clamp(mon.left as f32 + 4.0, (mon.right as f32 - tip_w - 4.0).max(mon.left as f32 + 4.0));
             let mut ty = btn.rect.top as f32 - tip_h - 6.0 * s;
             if ty < mon.top as f32 + 4.0 {
                 ty = btn.rect.bottom as f32 + 6.0 * s;
             }
-            let tip_rr = rr(rect_f(tx, ty, tx + tip_w, ty + tip_h), 5.0 * s);
-            ctx.FillRoundedRectangle(&tip_rr, &panel_bg);
-            ctx.DrawRoundedRectangle(&tip_rr, &panel_border, 1.0, None);
-            draw_text_str(ctx, btn.tooltip, &tip_fmt, &tip_rr.rect, &fg);
+            draw_tooltip_pill(gpu, ctx, btn.tooltip, tx, ty, tip_w, tip_h, &panel_bg, &panel_border, &fg, s)?;
         }
+    }
+    Ok(())
+}
+
+pub(super) fn draw_cursor_hint(
+    gpu: &GpuContext,
+    ctx: &ID2D1DeviceContext,
+    cx: i32,
+    cy: i32,
+    text: &str,
+    mon: PhysRect,
+    scale: f64,
+) -> Result<()> {
+    let s = scale.clamp(1.0, 2.5) as f32;
+    let (tip_w, tip_h) = measure_tooltip_size(text, s);
+    let (offset_x, offset_y) = (14.0 * s, 18.0 * s);
+
+    let mut tx = cx as f32 + offset_x;
+    if tx + tip_w > mon.right as f32 - 4.0 {
+        tx = cx as f32 - offset_x - tip_w;
+    }
+    tx = tx.clamp(mon.left as f32 + 4.0, (mon.right as f32 - tip_w - 4.0).max(mon.left as f32 + 4.0));
+
+    let mut ty = cy as f32 + offset_y;
+    if ty + tip_h > mon.bottom as f32 - 4.0 {
+        ty = cy as f32 - offset_y - tip_h;
+    }
+    ty = ty.clamp(mon.top as f32 + 4.0, (mon.bottom as f32 - tip_h - 4.0).max(mon.top as f32 + 4.0));
+
+    unsafe {
+        let panel_bg = solid_brush(ctx, 0.11, 0.12, 0.14, 0.94)?;
+        let panel_border = solid_brush(ctx, 1.0, 1.0, 1.0, 0.14)?;
+        let fg = solid_brush(ctx, 0.96, 0.97, 0.98, 1.0)?;
+        draw_tooltip_pill(gpu, ctx, text, tx, ty, tip_w, tip_h, &panel_bg, &panel_border, &fg, s)?;
+    }
+    Ok(())
+}
+
+fn measure_tooltip_size(text: &str, s: f32) -> (f32, f32) {
+    let char_units: f32 = text.chars().map(|c| if c.is_ascii() { 0.62 } else { 1.05 }).sum();
+    ((char_units * 11.5 * s + 18.0 * s).max(46.0 * s), 24.0 * s)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_tooltip_pill(
+    gpu: &GpuContext,
+    ctx: &ID2D1DeviceContext,
+    text: &str,
+    tx: f32,
+    ty: f32,
+    tip_w: f32,
+    tip_h: f32,
+    panel_bg: &ID2D1SolidColorBrush,
+    panel_border: &ID2D1SolidColorBrush,
+    fg: &ID2D1SolidColorBrush,
+    s: f32,
+) -> Result<()> {
+    let tip_fmt = create_text_format(gpu, "Microsoft YaHei UI", 11.5 * s, false, true)?;
+    let tip_rr = rr(rect_f(tx, ty, tx + tip_w, ty + tip_h), 5.0 * s);
+    unsafe {
+        ctx.FillRoundedRectangle(&tip_rr, panel_bg);
+        ctx.DrawRoundedRectangle(&tip_rr, panel_border, 1.0, None);
+        draw_text_str(ctx, text, &tip_fmt, &tip_rr.rect, fg);
     }
     Ok(())
 }

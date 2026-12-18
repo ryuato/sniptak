@@ -28,13 +28,13 @@ pub fn recognize_words_offline(
 
     let engine = create_ocr_engine()?;
 
-    let writer = DataWriter::new().map_err(|e| format!("初始化 OCR 缓冲区失败: {e}"))?;
+    let writer = DataWriter::new().map_err(|e| crate::format_win_err("初始化 OCR 缓冲区失败", e))?;
     writer
         .WriteBytes(&bgra[..(width as usize * height as usize * 4)])
-        .map_err(|e| format!("写入 OCR 像素失败: {e}"))?;
+        .map_err(|e| crate::format_win_err("写入 OCR 像素失败", e))?;
     let buffer = writer
         .DetachBuffer()
-        .map_err(|e| format!("分离 OCR 缓冲区失败: {e}"))?;
+        .map_err(|e| crate::format_win_err("分离 OCR 缓冲区失败", e))?;
 
     let software_bitmap = SoftwareBitmap::CreateCopyFromBuffer(
         &buffer,
@@ -42,18 +42,18 @@ pub fn recognize_words_offline(
         width as i32,
         height as i32,
     )
-    .map_err(|e| format!("创建 SoftwareBitmap 失败: {e}"))?;
+    .map_err(|e| crate::format_win_err("创建 SoftwareBitmap 失败", e))?;
 
     let op = engine
         .RecognizeAsync(&software_bitmap)
-        .map_err(|e| format!("启动离线 OCR 失败: {e}"))?;
+        .map_err(|e| crate::format_win_err("启动离线 OCR 失败", e))?;
     let result = op
         .join()
-        .map_err(|e| format!("等待 OCR 识别结果失败: {e}"))?;
+        .map_err(|e| crate::format_win_err("等待 OCR 识别结果失败", e))?;
 
     let lines = result
         .Lines()
-        .map_err(|e| format!("读取 OCR 文本行失败: {e}"))?;
+        .map_err(|e| crate::format_win_err("读取 OCR 文本行失败", e))?;
     let mut words_out = Vec::new();
     for (line_idx, line) in lines.into_iter().enumerate() {
         let Ok(words) = line.Words() else {

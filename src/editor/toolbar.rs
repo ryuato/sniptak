@@ -14,6 +14,7 @@ pub enum ToolbarAction {
     Copy,
     SelectSize(usize),
     SelectColor(usize),
+    SelectCustomColor,
     ToggleColorPicker,
     ToggleMosaicBlur,
     SetEraserObjectMode(bool),
@@ -42,6 +43,7 @@ pub enum ButtonIcon {
     Close,
     Copy,
     Swatch(usize),
+    CustomSwatch,
     DotSize(usize),
     MosaicPixel,
     MosaicBlur,
@@ -116,7 +118,7 @@ pub fn compute_toolbar_layout(
         (ButtonIcon::Ellipse, "椭圆（单击起点，再次单击完成）", ToolKind::Ellipse),
         (ButtonIcon::Line, "直线（单击起点，再次单击完成，Shift 吸附 45°）", ToolKind::Line),
         (ButtonIcon::Arrow, "箭头（单击起点，再次单击完成，Shift 吸附 45°）", ToolKind::Arrow),
-        (ButtonIcon::Polyline, "折线（单击加点，双击/右键/Enter 结束）", ToolKind::Polyline),
+        (ButtonIcon::Polyline, "折线（单击加点，双击/Enter 结束，右键取消末段）", ToolKind::Polyline),
         (ButtonIcon::Pen, "画笔", ToolKind::Pen),
         (ButtonIcon::Highlighter, "荧光笔", ToolKind::Highlighter),
         (ButtonIcon::MosaicBrush, "马赛克", ToolKind::Mosaic),
@@ -220,8 +222,10 @@ pub fn compute_toolbar_layout(
         } else {
             0
         };
+        let has_custom_color = store.custom_color.is_some();
         let right_w = if show_colors {
-            ((PALETTE.len() + 1) as i32) * (sub_btn + gap) - gap
+            let color_btn_count = PALETTE.len() + 1 + usize::from(has_custom_color);
+            (color_btn_count as i32) * (sub_btn + gap) - gap
         } else if show_mosaic_mode {
             sub_btn
         } else if show_eraser_mode {
@@ -271,6 +275,17 @@ pub fn compute_toolbar_layout(
                 });
                 sx += sub_btn + gap;
             }
+            if has_custom_color {
+                buttons.push(ToolbarButton {
+                    rect: PhysRect::new(sx, sy, sx + sub_btn, sy + sub_btn),
+                    icon: ButtonIcon::CustomSwatch,
+                    tooltip: "自定义颜色",
+                    action: ToolbarAction::SelectCustomColor,
+                    active: store.active_color_idx.is_none(),
+                    accent: false,
+                });
+                sx += sub_btn + gap;
+            }
             // Custom HSV color palette button
             let pal_btn_rect = PhysRect::new(sx, sy, sx + sub_btn, sy + sub_btn);
             buttons.push(ToolbarButton {
@@ -278,7 +293,7 @@ pub fn compute_toolbar_layout(
                 icon: ButtonIcon::PaletteWheel,
                 tooltip: "调色盘（自定义任意颜色）",
                 action: ToolbarAction::ToggleColorPicker,
-                active: store.color_picker_open || store.active_color_idx.is_none(),
+                active: store.color_picker_open,
                 accent: false,
             });
 
@@ -365,5 +380,81 @@ pub fn compute_toolbar_layout(
         size_slider,
         color_picker,
         buttons,
+    }
+}
+
+/// Returns the cursor-adjacent hint text for click-to-place drafts, aligned with toolbar tooltips.
+pub fn draft_cursor_hint(draft: &Annotation) -> Option<&'static str> {
+    match draft {
+        Annotation::Rect { .. } | Annotation::Ellipse { .. } => Some("再次单击完成"),
+        Annotation::Line { .. } | Annotation::Arrow { .. } => Some("再次单击完成，Shift 吸附 45°"),
+        Annotation::Polyline { .. } => Some("单击加点，双击/Enter 结束，右键取消末段"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::annotation::PALETTE;
+
+    #[test]
+    fn draft_cursor_hints_match_toolbar_tooltips() {
+        let color = PALETTE[0];
+        let rect = Annotation::Rect { p1: (0.0, 0.0), p2: (10.0, 10.0), color, width: 2.0 };
+        let ellipse = Annotation::Ellipse { p1: (0.0, 0.0), p2: (10.0, 10.0), color, width: 2.0 };
+        let line = Annotation::Line { start: (0.0, 0.0), end: (10.0, 10.0), color, width: 2.0 };
+        let arrow = Annotation::Arrow { start: (0.0, 0.0), end: (10.0, 10.0), color, width: 2.0 };
+        let polyline = Annotation::Polyline { points: vec![(0.0, 0.0), (10.0, 10.0)], color, width: 2.0 };
+        let pen = Annotation::Freehand { points: vec![(0.0, 0.0)], color, width: 2.0, is_highlighter: false };
+
+        assert_eq!(draft_cursor_hint(&rect), Some("再次单击完成"));
+        assert_eq!(draft_cursor_hint(&ellipse), Some("再次单击完成"));
+        assert_eq!(draft_cursor_hint(&line), Some("再次单击完成，Shift 吸附 45°"));
+        assert_eq!(draft_cursor_hint(&arrow), Some("再次单击完成，Shift 吸附 45°"));
+        assert_eq!(draft_cursor_hint(&polyline), Some("单击加点，双击/Enter 结束，右键取消末段"));
+        assert_eq!(draft_cursor_hint(&pen), None);
+    }
+
+    #[test]
+    fn custom_swatch_appears_after_hsv_pick_and_persists() {
+        let sel = PhysRect::new(100, 100, 500, 400);
+        let mon = PhysRect::new(0, 0, 1920, 1080);
+        let mut store = AnnotationStore::default();
+        store.select_tool(ToolKind::Pen);
+
+        let before = compute_toolbar_layout(sel, mon, 1.0, &store, false, false);
+        assert!(!before.buttons.iter().any(|b| b.icon == ButtonIcon::CustomSwatch));
+
+        store.set_hsv_color(200.0, 0.8, 0.9);
+        let after_pick = compute_toolbar_layout(sel, mon, 1.0, &store, false, false);
+        let custom_btn = after_pick
+            .buttons
+            .iter()
+            .find(|b| b.icon == ButtonIcon::CustomSwatch)
+            .expect("custom swatch button should appear");
+        assert!(custom_btn.active);
+        assert_eq!(custom_btn.action, ToolbarAction::SelectCustomColor);
+
+        let pal_btn = after_pick
+            .buttons
+            .iter()
+            .find(|b| b.icon == ButtonIcon::PaletteWheel)
+            .unwrap();
+        assert!(!pal_btn.active);
+
+        let picked = store.current_color();
+        store.set_preset_color(0);
+        let after_preset = compute_toolbar_layout(sel, mon, 1.0, &store, false, false);
+        let custom_btn = after_preset
+            .buttons
+            .iter()
+            .find(|b| b.icon == ButtonIcon::CustomSwatch)
+            .expect("custom swatch should persist after switching to preset");
+        assert!(!custom_btn.active);
+
+        store.select_custom_color();
+        assert_eq!(store.current_color(), picked);
+        assert_eq!(store.active_color_idx, None);
     }
 }

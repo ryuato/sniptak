@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs;
 use std::sync::Arc;
 use std::thread;
@@ -16,18 +15,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event_loop::ActiveEventLoop;
 use winit::platform::windows::WindowAttributesExtWindows;
-use winit::window::{CursorIcon, Window, WindowAttributes, WindowId, WindowLevel};
+use winit::window::{CursorIcon, CustomCursor, Window, WindowAttributes, WindowId, WindowLevel};
 
 use crate::capture::detect::{TopWindowInfo, UiElementRect, collect_top_windows};
 use crate::capture::{DesktopCapture, PhysRect, capture_all_monitors};
 use crate::config::{ImageFormat, MosaicStyle};
-use crate::editor::annotation::{AnnotationStore, ToolKind};
+use crate::editor::annotation::{Annotation, AnnotationStore, ToolKind};
 use crate::editor::renderer::{
-    EditorRenderParams, OcrOverlayState, build_mosaic_bitmap, render_editor_frame,
-    render_export_bgra,
+    EditorRenderParams, OcrOverlayState, build_mosaic_bitmap, measure_text_size,
+    render_editor_frame, render_export_bgra,
 };
 use crate::editor::selection::DragSession;
-use crate::editor::toolbar::{ToolbarAction, ToolbarLayout, compute_toolbar_layout};
+use crate::editor::toolbar::{ToolbarAction, ToolbarLayout, compute_toolbar_layout, draft_cursor_hint};
 use crate::event::AppEvent;
 use crate::gpu::{GpuSurface, is_device_lost};
 use crate::io::clipboard::copy_image_to_clipboard;
@@ -36,7 +35,15 @@ use crate::pin::PinWindow;
 use crate::pin::window::window_hwnd;
 
 use super::SniptakApp;
-use super::capture_input::{is_circle_brush_hover, sync_capture_cursor_visibility};
+use super::capture_input::{
+    hovered_annotation_index, is_circle_brush_hover, is_object_eraser_hover, sync_capture_cursor,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CaptureCursor {
+    Icon(CursorIcon),
+    Blank,
+}
 
 pub(super) struct CaptureOverlayWindow {
     pub window: Arc<Window>,
@@ -45,6 +52,7 @@ pub(super) struct CaptureOverlayWindow {
     pub bg_bitmap: ID2D1Bitmap1,
     pub mosaic_bitmap: Option<ID2D1Bitmap1>,
     pub cursor_bitmap: Option<ID2D1Bitmap1>,
+    pub current_cursor: CaptureCursor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +65,7 @@ pub(super) enum ToolbarDragKind {
 pub(super) struct CaptureSession {
     pub gen_id: u64,
     pub desktop: DesktopCapture,
-    pub overlays: HashMap<WindowId, CaptureOverlayWindow>,
+    pub overlays: Vec<CaptureOverlayWindow>,
     pub top_windows: Vec<TopWindowInfo>,
     pub uia_elements: Vec<UiElementRect>,
     pub selection: PhysRect,
@@ -71,12 +79,22 @@ pub(super) struct CaptureSession {
     pub toolbar_drag: Option<ToolbarDragKind>,
     pub ocr_overlay: Option<OcrOverlayState>,
     pub cursor_pos: (i32, i32),
-    pub os_cursor_hidden: bool,
+    pub blank_cursor: Option<CustomCursor>,
     pub held_nudge_dirs: [bool; 4],
     pub magnifier_rgb_mode: bool,
     pub show_cursor: bool,
     pub last_click_time: Option<Instant>,
     pub last_click_pos: (i32, i32),
+}
+
+impl CaptureSession {
+    pub(super) fn overlay(&self, wid: WindowId) -> Option<&CaptureOverlayWindow> {
+        self.overlays.iter().find(|ov| ov.window.id() == wid)
+    }
+
+    pub(super) fn overlay_mut(&mut self, wid: WindowId) -> Option<&mut CaptureOverlayWindow> {
+        self.overlays.iter_mut().find(|ov| ov.window.id() == wid)
+    }
 }
 
 impl SniptakApp {
@@ -105,7 +123,7 @@ impl SniptakApp {
         let gen_id = self.capture_gen;
         self.uia_worker.reset_session();
 
-        let mut overlays = HashMap::new();
+        let mut overlays = Vec::with_capacity(desktop.monitors.len());
         for mon in &desktop.monitors {
             let (w, h) = (mon.rect.width().max(1) as u32, mon.rect.height().max(1) as u32);
             let attrs = WindowAttributes::default()
@@ -153,10 +171,15 @@ impl SniptakApp {
                 .ok()
             });
 
-            overlays.insert(
-                window.id(),
-                CaptureOverlayWindow { window, surface, monitor_rect: mon.rect, bg_bitmap, mosaic_bitmap, cursor_bitmap },
-            );
+            overlays.push(CaptureOverlayWindow {
+                window,
+                surface,
+                monitor_rect: mon.rect,
+                bg_bitmap,
+                mosaic_bitmap,
+                cursor_bitmap,
+                current_cursor: CaptureCursor::Icon(CursorIcon::Crosshair),
+            });
         }
 
         if overlays.is_empty() {
@@ -164,13 +187,19 @@ impl SniptakApp {
             return;
         }
 
-        let mut annotations = AnnotationStore::default();
-        annotations.mosaic_blur = self.config.mosaic_style == MosaicStyle::Blur;
+        let annotations = AnnotationStore {
+            mosaic_blur: self.config.mosaic_style == MosaicStyle::Blur,
+            ..Default::default()
+        };
         let selection = preset_selection.map(|r| r.intersect(&desktop.virtual_bounds)).unwrap_or_default();
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
+
+        let blank_cursor = CustomCursor::from_rgba(vec![0, 0, 0, 0], 1, 1, 0, 0)
+            .ok()
+            .map(|src| event_loop.create_custom_cursor(src));
 
         let mut session = CaptureSession {
             gen_id,
@@ -189,7 +218,7 @@ impl SniptakApp {
             toolbar_drag: None,
             ocr_overlay: None,
             cursor_pos: (pt.x, pt.y),
-            os_cursor_hidden: false,
+            blank_cursor,
             held_nudge_dirs: [false; 4],
             magnifier_rgb_mode: false,
             show_cursor: self.config.capture_cursor,
@@ -201,15 +230,15 @@ impl SniptakApp {
         self.render_all_capture_overlays();
 
         if let Some(ref session) = self.capture {
-            for ov in session.overlays.values() {
+            for ov in &session.overlays {
                 ov.window.set_cursor(CursorIcon::Crosshair);
                 ov.window.set_visible(true);
             }
             let target_ov = session
                 .overlays
-                .values()
+                .iter()
                 .find(|ov| ov.monitor_rect.contains(pt.x, pt.y))
-                .or_else(|| session.overlays.values().next());
+                .or_else(|| session.overlays.first());
             if let Some(ov) = target_ov {
                 if let Some(hwnd) = window_hwnd(&ov.window) {
                     force_foreground_window(hwnd);
@@ -221,11 +250,6 @@ impl SniptakApp {
 
     pub(super) fn close_capture(&mut self) {
         if let Some(session) = self.capture.take() {
-            if session.os_cursor_hidden {
-                for ov in session.overlays.values() {
-                    ov.window.set_cursor_visible(true);
-                }
-            }
             if !session.selection.is_empty() {
                 self.history.record_selection(session.selection);
             }
@@ -239,7 +263,7 @@ impl SniptakApp {
         let gpu = self.gpu.as_ref().ok_or_else(|| "GPU 未初始化".to_string())?;
         let session = self.capture.as_mut().ok_or_else(|| "无活跃截图".to_string())?;
         session.annotations.commit_active_text();
-        session.annotations.commit_active_polyline();
+        session.annotations.commit_active_polyline(false);
         session.annotations.draft = None;
         let sel = if !session.selection.is_empty() {
             session.selection
@@ -284,7 +308,7 @@ impl SniptakApp {
         let owner = self
             .capture
             .as_ref()
-            .and_then(|s| s.overlays.values().next())
+            .and_then(|s| s.overlays.first())
             .and_then(|ov| window_hwnd(&ov.window))
             .unwrap_or_default();
 
@@ -332,11 +356,12 @@ impl SniptakApp {
         if session.ocr_overlay.is_some() {
             session.ocr_overlay = None;
             recompute_session_toolbar(session);
+            sync_capture_cursor(session, None);
             self.request_capture_redraw();
             return;
         }
         session.annotations.commit_active_text();
-        session.annotations.commit_active_polyline();
+        session.annotations.commit_active_polyline(false);
         session.annotations.draft = None;
         if session.selection.is_empty() {
             return;
@@ -356,6 +381,7 @@ impl SniptakApp {
             loading: true,
         });
         recompute_session_toolbar(session);
+        sync_capture_cursor(session, None);
         self.request_capture_redraw();
 
         let proxy = self.proxy.clone();
@@ -366,6 +392,15 @@ impl SniptakApp {
     }
 
     pub(super) fn render_all_capture_overlays(&mut self) {
+        if let (Some(gpu), Some(session)) = (self.gpu.as_ref(), self.capture.as_mut()) {
+            for item in &mut session.annotations.items {
+                if let Annotation::Text { text, font_size, measured_size, .. } = item
+                    && measured_size.is_none()
+                {
+                    *measured_size = measure_text_size(gpu, text, *font_size);
+                }
+            }
+        }
         let mut device_lost = false;
         if let (Some(gpu), Some(session)) = (self.gpu.as_ref(), self.capture.as_ref()) {
             let hover_rect = session.hover_candidates.get(session.hover_level).copied();
@@ -385,7 +420,19 @@ impl SniptakApp {
                 None
             };
 
-            for ov in session.overlays.values() {
+            let hovered_annotation = hovered_annotation_index(session);
+            let cursor_hint = (!self.config.hide_cursor_hints)
+                .then(|| {
+                    session
+                        .annotations
+                        .draft
+                        .as_ref()
+                        .and_then(draft_cursor_hint)
+                        .or_else(|| is_object_eraser_hover(session).then_some("点击擦除"))
+                        .map(|text| (session.cursor_pos.0, session.cursor_pos.1, text))
+                })
+                .flatten();
+            for ov in &session.overlays {
                 let cursor_bitmap = session
                     .show_cursor
                     .then(|| ov.cursor_bitmap.as_ref().zip(session.desktop.cursor.as_ref().map(|c| c.rect)))
@@ -399,9 +446,11 @@ impl SniptakApp {
                     selection: session.selection,
                     hover_rect,
                     annotations: &session.annotations,
+                    hovered_annotation,
                     toolbar: &session.toolbar,
                     hovered_toolbar_btn: session.hovered_toolbar_btn,
                     ocr_overlay: session.ocr_overlay.as_ref(),
+                    cursor_hint,
                     brush_cursor: is_circle_brush_hover(session).then(|| {
                         (session.cursor_pos.0, session.cursor_pos.1, session.annotations.current_stroke_width() * 0.5)
                     }),
@@ -425,7 +474,7 @@ impl SniptakApp {
 
     pub(super) fn request_capture_redraw(&self) {
         if let Some(ref session) = self.capture {
-            for ov in session.overlays.values() {
+            for ov in &session.overlays {
                 ov.window.request_redraw();
             }
         }
@@ -444,17 +493,21 @@ impl SniptakApp {
             match action {
                 ToolbarAction::Tool(kind) => {
                     session.annotations.commit_active_text();
-                    session.annotations.commit_active_polyline();
+                    session.annotations.commit_active_polyline(false);
                     session.annotations.draft = None;
                     session.annotations.select_tool(kind);
                     recompute_session_toolbar(session);
-                    sync_capture_cursor_visibility(session);
+                    sync_capture_cursor(session, None);
                 }
                 ToolbarAction::Undo => {
+                    session.annotations.commit_active_text();
                     session.annotations.undo();
+                    sync_capture_cursor(session, None);
                 }
                 ToolbarAction::Redo => {
+                    session.annotations.commit_active_text();
                     session.annotations.redo();
+                    sync_capture_cursor(session, None);
                 }
                 ToolbarAction::ToggleCursor => {
                     session.show_cursor = !session.show_cursor;
@@ -470,6 +523,12 @@ impl SniptakApp {
                     session.annotations.recolor_selected(col);
                     recompute_session_toolbar(session);
                 }
+                ToolbarAction::SelectCustomColor => {
+                    session.annotations.select_custom_color();
+                    let col = session.annotations.current_color();
+                    session.annotations.recolor_selected(col);
+                    recompute_session_toolbar(session);
+                }
                 ToolbarAction::ToggleColorPicker => {
                     session.annotations.color_picker_open = !session.annotations.color_picker_open;
                     recompute_session_toolbar(session);
@@ -481,7 +540,7 @@ impl SniptakApp {
                 ToolbarAction::SetEraserObjectMode(obj_mode) => {
                     session.annotations.eraser_object_mode = obj_mode;
                     recompute_session_toolbar(session);
-                    sync_capture_cursor_visibility(session);
+                    sync_capture_cursor(session, None);
                 }
                 _ => {}
             }
@@ -499,9 +558,9 @@ pub(super) fn recompute_session_toolbar(session: &mut CaptureSession) {
     let (anchor_x, anchor_y) = (session.selection.right - 1, session.selection.bottom - 1);
     let (mon_rect, scale) = session
         .overlays
-        .values()
+        .iter()
         .find(|ov| ov.monitor_rect.contains(anchor_x, anchor_y))
-        .or_else(|| session.overlays.values().next())
+        .or_else(|| session.overlays.first())
         .map(|ov| (ov.monitor_rect, ov.window.scale_factor()))
         .unwrap_or((session.desktop.virtual_bounds, 1.0));
 

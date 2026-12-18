@@ -28,6 +28,11 @@ use crate::sys::tray_hotkey::{acquire_single_instance, spawn_tray_hotkey_thread}
 
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 
+#[inline(never)]
+pub fn format_win_err(context: &str, err: windows::core::Error) -> String {
+    format!("{context}: {err}")
+}
+
 pub fn log_error_line(context: &str, detail: &str) {
     let Some(path) = LOG_PATH.get() else {
         return;

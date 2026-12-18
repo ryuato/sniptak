@@ -55,19 +55,19 @@ fn encode_with_container(
     }
     unsafe {
         let stream: IStream = CreateStreamOnHGlobal(HGLOBAL::default(), true)
-            .map_err(|e| format!("创建内存流失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("创建内存流失败", e))?;
         let encoder = wic
             .CreateEncoder(container, std::ptr::null())
-            .map_err(|e| format!("创建 WIC 编码器失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("创建 WIC 编码器失败", e))?;
         encoder
             .Initialize(&stream, WICBitmapEncoderNoCache)
-            .map_err(|e| format!("初始化 WIC 编码器失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("初始化 WIC 编码器失败", e))?;
 
         let mut frame = None;
         let mut prop_bag = None;
         encoder
             .CreateNewFrame(&mut frame, &mut prop_bag)
-            .map_err(|e| format!("创建 WIC 帧失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("创建 WIC 帧失败", e))?;
         let frame = frame.ok_or_else(|| "WIC 帧为空".to_string())?;
 
         if let (Some(q), Some(bag)) = (jpeg_quality, prop_bag.as_ref()) {
@@ -82,27 +82,27 @@ fn encode_with_container(
 
         frame
             .Initialize(prop_bag.as_ref())
-            .map_err(|e| format!("初始化 WIC 帧失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("初始化 WIC 帧失败", e))?;
         frame
             .SetSize(width, height)
-            .map_err(|e| format!("设置尺寸失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("设置尺寸失败", e))?;
 
         let mut fmt = GUID_WICPixelFormat32bppBGRA;
         frame
             .SetPixelFormat(&mut fmt)
-            .map_err(|e| format!("设置像素格式失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("设置像素格式失败", e))?;
 
         let stride = width * 4;
         frame
             .WritePixels(height, stride, bgra)
-            .map_err(|e| format!("写入像素失败: {e}"))?;
-        frame.Commit().map_err(|e| format!("提交帧失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("写入像素失败", e))?;
+        frame.Commit().map_err(|e| crate::format_win_err("提交帧失败", e))?;
         encoder
             .Commit()
-            .map_err(|e| format!("提交编码器失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("提交编码器失败", e))?;
 
         let hglobal = GetHGlobalFromStream(&stream)
-            .map_err(|e| format!("读取编码流失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("读取编码流失败", e))?;
         let size = GlobalSize(hglobal);
         let ptr = GlobalLock(hglobal);
         if ptr.is_null() {
@@ -125,26 +125,26 @@ pub fn decode_image_to_pbgra(
     unsafe {
         let wic_stream = wic
             .CreateStream()
-            .map_err(|e| format!("创建 WIC 流失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("创建 WIC 流失败", e))?;
         wic_stream
             .InitializeFromMemory(bytes)
-            .map_err(|e| format!("初始化 WIC 内存流失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("初始化 WIC 内存流失败", e))?;
         let decoder = wic
             .CreateDecoderFromStream(&wic_stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
-            .map_err(|e| format!("创建 WIC 解码器失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("创建 WIC 解码器失败", e))?;
         let frame = decoder
             .GetFrame(0)
-            .map_err(|e| format!("读取图像帧失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("读取图像帧失败", e))?;
 
         let mut w = 0u32;
         let mut h = 0u32;
         frame
             .GetSize(&mut w, &mut h)
-            .map_err(|e| format!("读取图像尺寸失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("读取图像尺寸失败", e))?;
 
         let converter = wic
             .CreateFormatConverter()
-            .map_err(|e| format!("创建格式转换器失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("创建格式转换器失败", e))?;
         converter
             .Initialize(
                 &frame,
@@ -154,13 +154,13 @@ pub fn decode_image_to_pbgra(
                 0.0,
                 WICBitmapPaletteTypeCustom,
             )
-            .map_err(|e| format!("转换图像像素格式失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("转换图像像素格式失败", e))?;
 
         let stride = w * 4;
         let mut out = vec![0u8; (stride * h) as usize];
         converter
             .CopyPixels(std::ptr::null(), stride, &mut out)
-            .map_err(|e| format!("拷贝像素失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("拷贝像素失败", e))?;
         Ok((w, h, out))
     }
 }

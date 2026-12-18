@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_STAGING, ID3D11Texture2D,
@@ -11,11 +9,11 @@ use windows::core::Interface;
 use crate::gpu::GpuContext;
 
 /// Attempts DXGI Desktop Duplication for all attached outputs on the primary adapter.
-/// Returns a map from monitor device name (e.g. `\\.\DISPLAY1`) to tightly packed BGRA8 pixels.
+/// Returns `(device_name, bgra8_pixels)` pairs (e.g. `\\.\DISPLAY1`).
 /// Any output that fails (RDP, elevated desktop, transient timeout) is omitted so the caller
 /// seamlessly falls back to GDI `BitBlt`.
-pub fn capture_outputs_dxgi(gpu: &GpuContext) -> HashMap<String, Vec<u8>> {
-    let mut results = HashMap::new();
+pub fn capture_outputs_dxgi(gpu: &GpuContext) -> Vec<(String, Vec<u8>)> {
+    let mut results = Vec::new();
     let Ok(adapter) = (unsafe { gpu.dxgi_device.GetAdapter() }) else {
         return results;
     };
@@ -40,7 +38,7 @@ pub fn capture_outputs_dxgi(gpu: &GpuContext) -> HashMap<String, Vec<u8>> {
             continue;
         };
         if let Some(bgra) = capture_single_output_dxgi(gpu, &output1) {
-            results.insert(dev_name, bgra);
+            results.push((dev_name, bgra));
         }
     }
     results

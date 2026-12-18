@@ -83,10 +83,10 @@ fn set_registry_run(exe_path: &str) -> Result<(), String> {
         let mut hkey = HKEY::default();
         RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_WRITE, &mut hkey)
             .ok()
-            .map_err(|e| format!("打开注册表失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("打开注册表失败", e))?;
         let res = RegSetValueExW(hkey, REG_VALUE_NAME, Some(0), REG_SZ, Some(bytes));
         let _ = RegCloseKey(hkey);
-        res.ok().map_err(|e| format!("写入开机自启注册表失败: {e}"))
+        res.ok().map_err(|e| crate::format_win_err("写入开机自启注册表失败", e))
     }
 }
 
@@ -106,7 +106,7 @@ fn connect_task_service() -> Result<ITaskService, String> {
     ensure_com_sta();
     unsafe {
         let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
-            .map_err(|e| format!("初始化任务计划服务失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("初始化任务计划服务失败", e))?;
         service
             .Connect(
                 &VARIANT::default(),
@@ -114,7 +114,7 @@ fn connect_task_service() -> Result<ITaskService, String> {
                 &VARIANT::default(),
                 &VARIANT::default(),
             )
-            .map_err(|e| format!("连接任务计划服务失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("连接任务计划服务失败", e))?;
         Ok(service)
     }
 }
@@ -136,10 +136,10 @@ fn create_scheduled_task(exe_path: &str) -> Result<(), String> {
     unsafe {
         let folder = service
             .GetFolder(&BSTR::from("\\"))
-            .map_err(|e| format!("获取任务计划根目录失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("获取任务计划根目录失败", e))?;
         let task = service
             .NewTask(0)
-            .map_err(|e| format!("创建任务定义失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("创建任务定义失败", e))?;
 
         if let Ok(reg_info) = task.RegistrationInfo() {
             let _ = reg_info.SetDescription(&BSTR::from("Sniptak 管理员提权开机自启"));
@@ -158,25 +158,25 @@ fn create_scheduled_task(exe_path: &str) -> Result<(), String> {
 
         let triggers = task
             .Triggers()
-            .map_err(|e| format!("获取触发器集合失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("获取触发器集合失败", e))?;
         let trigger = triggers
             .Create(TASK_TRIGGER_LOGON)
-            .map_err(|e| format!("创建登录触发器失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("创建登录触发器失败", e))?;
         if let Ok(logon) = trigger.cast::<ILogonTrigger>() {
             let _ = logon.SetId(&BSTR::from("LogonTrigger1"));
         }
 
         let actions = task
             .Actions()
-            .map_err(|e| format!("获取动作集合失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("获取动作集合失败", e))?;
         let action = actions
             .Create(TASK_ACTION_EXEC)
-            .map_err(|e| format!("创建执行动作失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("创建执行动作失败", e))?;
         let exec: IExecAction = action
             .cast()
-            .map_err(|e| format!("转换执行动作接口失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("转换执行动作接口失败", e))?;
         exec.SetPath(&BSTR::from(exe_path))
-            .map_err(|e| format!("设置执行路径失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("设置执行路径失败", e))?;
 
         folder
             .RegisterTaskDefinition(
@@ -188,7 +188,7 @@ fn create_scheduled_task(exe_path: &str) -> Result<(), String> {
                 TASK_LOGON_INTERACTIVE_TOKEN,
                 &VARIANT::default(),
             )
-            .map_err(|e| format!("注册管理员自启任务失败（请以管理员身份运行一次后再勾选）: {e}"))?;
+            .map_err(|e| crate::format_win_err("注册管理员自启任务失败（请以管理员身份运行一次后再勾选）", e))?;
         Ok(())
     }
 }
@@ -198,7 +198,7 @@ fn remove_scheduled_task() -> Result<(), String> {
     unsafe {
         let folder = service
             .GetFolder(&BSTR::from("\\"))
-            .map_err(|e| format!("获取任务计划根目录失败: {e}"))?;
+            .map_err(|e| crate::format_win_err("获取任务计划根目录失败", e))?;
         let _ = folder.DeleteTask(&BSTR::from(TASK_NAME), 0);
         Ok(())
     }

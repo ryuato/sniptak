@@ -214,7 +214,7 @@ fn decode_dib_bytes(raw: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if hdr.biCompression == BI_BITFIELDS.0 && hdr.biSize == 40 {
         offset += 12;
     }
-    let src_stride = (((w * bpp as u32) + 31) / 32 * 4) as usize;
+    let src_stride = ((w * bpp as u32).div_ceil(32) * 4) as usize;
     if offset + src_stride * (h as usize) > raw.len() {
         return None;
     }

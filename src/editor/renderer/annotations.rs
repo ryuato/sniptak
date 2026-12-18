@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_STROKE_STYLE_PROPERTIES1, ID2D1Bitmap1, ID2D1DeviceContext,
     ID2D1Geometry, ID2D1PathGeometry1, ID2D1StrokeStyle1,
 };
+use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
 use windows::core::{Interface, Result};
 use windows_numerics::Vector2;
 
@@ -29,7 +30,11 @@ pub fn draw_all_annotations(
     mosaic_bitmap: Option<&ID2D1Bitmap1>,
     bg_origin: PhysRect,
 ) -> Result<()> {
-    for item in &store.items {
+    let editing_idx = store.active_text.as_ref().and_then(|e| e.editing_index);
+    for (i, item) in store.items.iter().enumerate() {
+        if editing_idx == Some(i) {
+            continue;
+        }
         draw_single_annotation(gpu, ctx, item, bg_bitmap, mosaic_bitmap, bg_origin)?;
     }
     if let Some(ref draft) = store.draft {
@@ -136,7 +141,7 @@ fn draw_single_annotation(
                 let fmt = create_text_format(gpu, "Microsoft YaHei UI", radius * 1.15, true, true)?;
                 draw_text_str(ctx, &number.to_string(), &fmt, &rect_f(center.0 - radius, center.1 - radius, center.0 + radius, center.1 + radius), &white);
             }
-            Annotation::Text { pos, text, color, font_size } => {
+            Annotation::Text { pos, text, color, font_size, .. } => {
                 let fmt = create_text_format(gpu, "Microsoft YaHei UI", *font_size, true, false)?;
                 let shadow = solid_brush(ctx, 0.0, 0.0, 0.0, 0.65)?;
                 let fg = ctx.CreateSolidColorBrush(&color.to_d2d(), None)?;
@@ -210,9 +215,41 @@ fn draw_active_text_edit(gpu: &GpuContext, ctx: &ID2D1DeviceContext, edit: &Acti
             ctx.DrawLine(pt2(edit.pos.0 + x1, uy), pt2(edit.pos.0 + x2.max(x1 + 8.0), uy), &border_brush, 2.0, None);
         }
 
-        let caret_x = edit.pos.0 + metrics.widthIncludingTrailingWhitespace + 2.0;
-        ctx.DrawLine(pt2(caret_x, edit.pos.1 + 2.0), pt2(caret_x, edit.pos.1 + edit.font_size * 1.2), &fg, 1.5, None);
+        let (caret_rel_x, caret_top, caret_bottom) =
+            measure_text_caret(&layout, wide_full.len() as u32, edit.font_size)?;
+        let caret_x = edit.pos.0 + caret_rel_x + 1.0;
+        ctx.DrawLine(
+            pt2(caret_x, edit.pos.1 + caret_top),
+            pt2(caret_x, edit.pos.1 + caret_bottom),
+            &fg,
+            1.5,
+            None,
+        );
         Ok(())
+    }
+}
+
+pub fn measure_text_size(gpu: &GpuContext, text: &str, font_size: f32) -> Option<(f32, f32)> {
+    unsafe {
+        let fmt = create_text_format(gpu, "Microsoft YaHei UI", font_size, true, false).ok()?;
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let layout = gpu.dwrite_factory.CreateTextLayout(&wide, &fmt, 2000.0, 2000.0).ok()?;
+        let mut metrics = Default::default();
+        layout.GetMetrics(&mut metrics).ok()?;
+        let w = metrics.widthIncludingTrailingWhitespace.max(metrics.width).max(1.0) + 1.0;
+        let h = metrics.height.max(font_size).max(1.0) + 1.0;
+        Some((w, h))
+    }
+}
+
+fn measure_text_caret(layout: &IDWriteTextLayout, utf16_len: u32, font_size: f32) -> Result<(f32, f32, f32)> {
+    unsafe {
+        let (mut rel_x, mut rel_y, mut metrics) = (0.0, 0.0, Default::default());
+        layout.HitTestTextPosition(utf16_len, false, &mut rel_x, &mut rel_y, &mut metrics)?;
+        let line_h = metrics.height.max(font_size * 1.2);
+        let top = rel_y + 2.0;
+        let bottom = (rel_y + line_h - 2.0).max(top + 4.0);
+        Ok((rel_x, top, bottom))
     }
 }
 
@@ -258,4 +295,58 @@ fn create_round_stroke_style(gpu: &GpuContext) -> Result<ID2D1StrokeStyle1> {
         ..Default::default()
     };
     unsafe { gpu.d2d_factory.CreateStrokeStyle(&props, None) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::measure_text_caret;
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_WEIGHT_BOLD, DWriteCreateFactory, IDWriteFactory,
+    };
+    use windows::core::w;
+
+    fn caret_for(text: &str, font_size: f32) -> (f32, f32, f32) {
+        unsafe {
+            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+            let fmt = factory
+                .CreateTextFormat(
+                    w!("Microsoft YaHei UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    font_size,
+                    w!("zh-CN"),
+                )
+                .unwrap();
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let layout = factory.CreateTextLayout(&wide, &fmt, 1200.0, 800.0).unwrap();
+            measure_text_caret(&layout, wide.len() as u32, font_size).unwrap()
+        }
+    }
+
+    #[test]
+    fn caret_follows_newline_and_multiline_text() {
+        let font_size = 24.0;
+        let (x_empty, top_empty, bottom_empty) = caret_for("", font_size);
+        assert_eq!(x_empty, 0.0);
+        assert!(bottom_empty > top_empty);
+
+        let (x_line1, top_line1, _) = caret_for("hello", font_size);
+        assert!(x_line1 > 10.0);
+        assert_eq!(top_line1, top_empty);
+
+        let (x_after_nl, top_after_nl, _) = caret_for("hello\n", font_size);
+        assert_eq!(x_after_nl, 0.0, "caret x should reset to line start after newline");
+        assert!(top_after_nl > top_line1 + font_size * 0.8, "caret y should move to next line after newline");
+
+        let (x_after_2nl, top_after_2nl, _) = caret_for("hello\n\n", font_size);
+        assert_eq!(x_after_2nl, 0.0);
+        assert!(top_after_2nl > top_after_nl + font_size * 0.8);
+
+        let (x_line2_short, top_line2_short, _) = caret_for("hello world\na", font_size);
+        assert!(x_line2_short > 0.0 && x_line2_short < x_line1);
+        assert_eq!(top_line2_short, top_after_nl);
+    }
 }

@@ -10,9 +10,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
-    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Geometry,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DASH_STYLE_DASH, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LAYER_OPTIONS1_NONE,
+    D2D1_LAYER_PARAMETERS1, D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES1, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Geometry,
     ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -30,6 +31,7 @@ use crate::editor::toolbar::ToolbarLayout;
 use crate::gpu::GpuContext;
 use crate::io::ocr::OcrWordBox;
 
+pub use annotations::measure_text_size;
 pub use annotations::draw_all_annotations;
 
 #[inline]
@@ -141,9 +143,11 @@ pub struct EditorRenderParams<'a> {
     pub selection: PhysRect,
     pub hover_rect: Option<PhysRect>,
     pub annotations: &'a AnnotationStore,
+    pub hovered_annotation: Option<usize>,
     pub toolbar: &'a ToolbarLayout,
     pub hovered_toolbar_btn: Option<usize>,
     pub ocr_overlay: Option<&'a OcrOverlayState>,
+    pub cursor_hint: Option<(i32, i32, &'a str)>,
     pub brush_cursor: Option<(i32, i32, f32)>,
     pub magnifier_pos: Option<(i32, i32)>,
     pub magnifier_rgb_mode: bool,
@@ -226,6 +230,25 @@ pub fn render_editor_frame(
         }
 
         if !p.selection.is_empty()
+            && let Some(idx) = p.hovered_annotation
+            && let Some(item) = p.annotations.items.get(idx)
+        {
+            let hover_brush = solid_brush(ctx, 0.25, 0.85, 1.0, 0.6)?;
+            let dash_props = D2D1_STROKE_STYLE_PROPERTIES1 {
+                dashStyle: D2D1_DASH_STYLE_DASH,
+                ..Default::default()
+            };
+            let dash_style = gpu.d2d_factory.CreateStrokeStyle(&dash_props, None)?;
+            let (l, t, r, b) = item.bounding_box();
+            ctx.DrawRectangle(
+                &rect_f(l + 0.5, t + 0.5, r - 0.5, b - 0.5),
+                &hover_brush,
+                1.0,
+                &dash_style,
+            );
+        }
+
+        if !p.selection.is_empty()
             && let Some(idx) = p.annotations.selected_index
             && let Some(item) = p.annotations.items.get(idx)
         {
@@ -260,6 +283,12 @@ pub fn render_editor_frame(
             && p.monitor_rect.contains(mx, my)
         {
             draw_magnifier(gpu, ctx, p.desktop, mx, my, p.monitor_rect, p.magnifier_rgb_mode, p.magnifier_coords_only, p.scale_factor)?;
+        }
+
+        if let Some((cx, cy, text)) = p.cursor_hint
+            && p.monitor_rect.contains(cx, cy)
+        {
+            chrome::draw_cursor_hint(gpu, ctx, cx, cy, text, p.monitor_rect, p.scale_factor)?;
         }
 
         if let Some((cx, cy, radius)) = p.brush_cursor

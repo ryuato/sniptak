@@ -8,7 +8,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{CursorIcon, WindowId};
+use winit::window::{Cursor, CursorIcon, CustomCursor, WindowId};
 
 use crate::capture::PhysRect;
 use crate::capture::detect::query_hover_candidates;
@@ -24,7 +24,10 @@ use crate::pin::window::window_hwnd;
 use crate::settings::hotkey_recorder::keycode_to_vk;
 
 use super::SniptakApp;
-use super::capture::{CaptureSession, ToolbarDragKind, collect_snap_targets, recompute_session_toolbar};
+use super::capture::{
+    CaptureCursor, CaptureOverlayWindow, CaptureSession, ToolbarDragKind, collect_snap_targets,
+    recompute_session_toolbar,
+};
 
 impl SniptakApp {
     pub(super) fn handle_capture_event(
@@ -37,7 +40,7 @@ impl SniptakApp {
             WindowEvent::RedrawRequested => self.render_all_capture_overlays(),
             WindowEvent::Resized(new_size) => {
                 if let Some(ref mut session) = self.capture
-                    && let Some(ov) = session.overlays.get_mut(&wid)
+                    && let Some(ov) = session.overlay_mut(wid)
                 {
                     let _ = ov.surface.resize(new_size.width, new_size.height);
                     ov.window.request_redraw();
@@ -134,7 +137,7 @@ impl SniptakApp {
         let mut uia_req: Option<(u64, isize, PhysRect, i32, i32)> = None;
 
         if let Some(ref mut session) = self.capture
-            && let Some(mon_rect) = session.overlays.get(&wid).map(|ov| ov.monitor_rect)
+            && let Some(mon_rect) = session.overlay(wid).map(|ov| ov.monitor_rect)
         {
             let vx = mon_rect.left + position.x.round() as i32;
             let vy = mon_rect.top + position.y.round() as i32;
@@ -143,7 +146,6 @@ impl SniptakApp {
             if was_brush || is_circle_brush_hover(session) {
                 need_redraw = true;
             }
-            sync_capture_cursor_visibility(session);
 
             if let Some(tdrag) = session.toolbar_drag {
                 apply_toolbar_drag(session, tdrag, vx, vy);
@@ -174,6 +176,7 @@ impl SniptakApp {
                         if let Some(item) = session.annotations.items.get_mut(edit.index) {
                             item.translate(dx, dy);
                         }
+                        sync_capture_cursor(session, Some(wid));
                     }
                     AnnotationEditMode::DragHandle { handle_idx } => {
                         let shift = is_shift_pressed(self.modifiers);
@@ -185,6 +188,7 @@ impl SniptakApp {
                 need_redraw = true;
             } else if let Some(ref mut draft) = session.annotations.draft {
                 update_draft_annotation(draft, (vx as f32, vy as f32), is_shift_pressed(self.modifiers));
+                sync_capture_cursor(session, Some(wid));
                 need_redraw = true;
             } else if session.selection.is_empty() {
                 if let Some(top) = session.top_windows.iter().find(|w| w.rect.contains(vx, vy)) {
@@ -195,9 +199,7 @@ impl SniptakApp {
                     session.hover_candidates = candidates;
                     session.hover_level = 0;
                 }
-                if let Some(ov) = session.overlays.get(&wid) {
-                    ov.window.set_cursor(CursorIcon::Crosshair);
-                }
+                sync_capture_cursor(session, Some(wid));
                 need_redraw = true;
             } else {
                 let next_hover = session.toolbar.hit_test_index(vx, vy);
@@ -205,32 +207,14 @@ impl SniptakApp {
                     session.hovered_toolbar_btn = next_hover;
                     need_redraw = true;
                 }
-                if session.annotations.active_tool == ToolKind::None
+                if (session.annotations.active_tool == ToolKind::None
+                    || is_object_eraser_active(session))
                     && session.annotations.active_text.is_none()
                     && session.ocr_overlay.is_none()
                 {
                     need_redraw = true;
                 }
-                let icon = if session.toolbar.contains(vx, vy) {
-                    CursorIcon::Pointer
-                } else if (session.ocr_overlay.is_some() || session.annotations.active_tool == ToolKind::Text)
-                    && session.selection.contains(vx, vy)
-                {
-                    CursorIcon::Text
-                } else if session.annotations.active_tool == ToolKind::Eraser && session.annotations.eraser_object_mode {
-                    CursorIcon::Default
-                } else if session.annotations.active_tool != ToolKind::None {
-                    CursorIcon::Crosshair
-                } else if let Some(handle_icon) = hover_selected_handle_cursor(session, vx as f32, vy as f32) {
-                    handle_icon
-                } else if session.lock_selection {
-                    CursorIcon::Crosshair
-                } else {
-                    hit_test_selection(session.selection, vx, vy).cursor_icon()
-                };
-                if let Some(ov) = session.overlays.get(&wid) {
-                    ov.window.set_cursor(icon);
-                }
+                sync_capture_cursor(session, Some(wid));
             }
         }
 
@@ -268,9 +252,8 @@ impl SniptakApp {
                 }
                 if session.annotations.active_text.is_some() {
                     session.annotations.commit_active_text();
-                    if let Some(ov) = session.overlays.get(&wid) {
-                        ov.window.set_ime_allowed(false);
-                    }
+                    disable_ime_on_overlays(session);
+                    sync_capture_cursor(session, Some(wid));
                 }
 
                 let now = Instant::now();
@@ -333,21 +316,45 @@ impl SniptakApp {
                         capture_mouse_on_overlay(session, wid);
                     } else if tool == ToolKind::None {
                         if let Some(hit_idx) = session.annotations.hit_test_topmost(vx as f32, vy as f32) {
-                            session.annotations.selected_index = Some(hit_idx);
-                            let old = session.annotations.items[hit_idx].clone();
-                            session.annotations.editing_selected = Some(SelectedAnnotationEdit {
-                                index: hit_idx,
-                                original: old,
-                                mode: AnnotationEditMode::Move { last_pt: (vx as f32, vy as f32) },
-                            });
-                            recompute_session_toolbar(session);
+                            if is_dbl
+                                && session.annotations.selected_index == Some(hit_idx)
+                                && let Some(Annotation::Text { pos, text, color, font_size, .. }) =
+                                    session.annotations.items.get(hit_idx).cloned()
+                            {
+                                session.annotations.selected_index = None;
+                                session.last_click_time = None;
+                                begin_text_edit(
+                                    session,
+                                    wid,
+                                    ActiveTextEdit {
+                                        pos,
+                                        committed: text,
+                                        preedit: String::new(),
+                                        color,
+                                        font_size,
+                                        editing_index: Some(hit_idx),
+                                    },
+                                );
+                                recompute_session_toolbar(session);
+                            } else {
+                                session.annotations.selected_index = Some(hit_idx);
+                                let old = session.annotations.items[hit_idx].clone();
+                                session.annotations.editing_selected = Some(SelectedAnnotationEdit {
+                                    index: hit_idx,
+                                    original: old,
+                                    mode: AnnotationEditMode::Move { last_pt: (vx as f32, vy as f32) },
+                                });
+                                recompute_session_toolbar(session);
+                                capture_mouse_on_overlay(session, wid);
+                                sync_capture_cursor(session, Some(wid));
+                            }
                         } else if zone == HitZone::Interior {
                             session.annotations.selected_index = None;
                             recompute_session_toolbar(session);
                             if !session.lock_selection {
                                 session.drag = Some(DragSession::begin_edit(DragKind::MoveInterior, session.selection, vx, vy));
-                                if let Some(ov) = session.overlays.get(&wid) {
-                                    ov.window.set_cursor(CursorIcon::Move);
+                                if let Some(ov) = session.overlay_mut(wid) {
+                                    apply_overlay_cursor(ov, None, CaptureCursor::Icon(CursorIcon::Move));
                                 }
                                 capture_mouse_on_overlay(session, wid);
                             }
@@ -389,24 +396,15 @@ impl SniptakApp {
                 {
                     session.selection = hover;
                 }
-                let (cx, cy) = session.cursor_pos;
-                let next_icon = if session.annotations.active_tool == ToolKind::None {
-                    hit_test_selection(session.selection, cx, cy).cursor_icon()
-                } else {
-                    CursorIcon::Crosshair
-                };
-                for ov in session.overlays.values() {
-                    ov.window.set_cursor(next_icon);
-                }
                 recompute_session_toolbar(session);
+                sync_capture_cursor(session, None);
             }
             if let Some(edit) = session.annotations.editing_selected.take() {
-                if matches!(edit.mode, AnnotationEditMode::DragHandle { .. }) {
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
+                unsafe {
+                    let _ = ReleaseCapture();
                 }
                 session.annotations.commit_replace(edit.index, edit.original);
+                sync_capture_cursor(session, None);
             }
             if !session.annotations.draft.as_ref().is_some_and(is_click_to_place_draft)
                 && let Some(draft) = session.annotations.draft.take()
@@ -425,18 +423,17 @@ impl SniptakApp {
                 recompute_session_toolbar(session);
             } else if session.annotations.active_text.is_some() {
                 session.annotations.active_text = None;
+                disable_ime_on_overlays(session);
             } else if matches!(session.annotations.draft, Some(Annotation::Polyline { .. })) {
-                session.annotations.commit_active_polyline();
+                session.annotations.commit_active_polyline(false);
             } else if session.annotations.draft.is_some() {
                 session.annotations.draft = None;
             } else if session.annotations.active_tool != ToolKind::None {
                 session.annotations.active_tool = ToolKind::None;
                 recompute_session_toolbar(session);
             } else if let Some(edit) = session.annotations.editing_selected.take() {
-                if matches!(edit.mode, AnnotationEditMode::DragHandle { .. }) {
-                    unsafe {
-                        let _ = ReleaseCapture();
-                    }
+                unsafe {
+                    let _ = ReleaseCapture();
                 }
                 if let Some(slot) = session.annotations.items.get_mut(edit.index) {
                     *slot = edit.original;
@@ -449,6 +446,9 @@ impl SniptakApp {
                 session.toolbar = ToolbarLayout::default();
             } else {
                 close_now = true;
+            }
+            if !close_now {
+                sync_capture_cursor(session, None);
             }
         }
         if close_now {
@@ -518,9 +518,8 @@ impl SniptakApp {
             match code {
                 KeyCode::Escape => {
                     session.annotations.commit_active_text();
-                    if let Some(ov) = session.overlays.get(&wid) {
-                        ov.window.set_ime_allowed(false);
-                    }
+                    disable_ime_on_overlays(session);
+                    sync_capture_cursor(session, Some(wid));
                 }
                 KeyCode::Backspace if edit.preedit.is_empty() => {
                     edit.committed.pop();
@@ -528,9 +527,8 @@ impl SniptakApp {
                 KeyCode::Enter if self.modifiers.shift_key() => edit.committed.push('\n'),
                 KeyCode::Enter => {
                     session.annotations.commit_active_text();
-                    if let Some(ov) = session.overlays.get(&wid) {
-                        ov.window.set_ime_allowed(false);
-                    }
+                    disable_ime_on_overlays(session);
+                    sync_capture_cursor(session, Some(wid));
                 }
                 _ => {
                     if let Some(ref txt) = event.text
@@ -551,6 +549,7 @@ impl SniptakApp {
                 KeyCode::Escape => {
                     session.ocr_overlay = None;
                     recompute_session_toolbar(session);
+                    sync_capture_cursor(session, None);
                     self.request_capture_redraw();
                     return;
                 }
@@ -591,7 +590,9 @@ impl SniptakApp {
                 let nx = (session.cursor_pos.0 + dx * step).clamp(vb.left, vb.right - 1);
                 let ny = (session.cursor_pos.1 + dy * step).clamp(vb.top, vb.bottom - 1);
                 session.cursor_pos = (nx, ny);
-                sync_capture_cursor_visibility(session);
+                if session.drag.is_none() && session.annotations.editing_selected.is_none() {
+                    sync_capture_cursor(session, None);
+                }
                 unsafe {
                     let _ = SetCursorPos(nx, ny);
                 }
@@ -621,7 +622,7 @@ impl SniptakApp {
                 } else if let Some(ref mut draft) = session.annotations.draft {
                     update_draft_annotation(draft, (nx as f32, ny as f32), is_shift_pressed(self.modifiers));
                 } else if session.selection.is_empty()
-                    && let Some(ov) = session.overlays.values().find(|o| o.monitor_rect.contains(nx, ny))
+                    && let Some(ov) = session.overlays.iter().find(|o| o.monitor_rect.contains(nx, ny))
                 {
                     session.hover_candidates = query_hover_candidates(nx, ny, &session.top_windows, &session.uia_elements, ov.monitor_rect);
                     session.hover_level = 0;
@@ -646,7 +647,7 @@ impl SniptakApp {
                 if let Some(ref mut session) = self.capture
                     && matches!(session.annotations.draft, Some(Annotation::Polyline { .. }))
                 {
-                    session.annotations.commit_active_polyline();
+                    session.annotations.commit_active_polyline(true);
                     self.request_capture_redraw();
                     return;
                 }
@@ -680,12 +681,18 @@ impl SniptakApp {
             }
             KeyCode::KeyS if self.modifiers.control_key() => self.action_save_capture(),
             KeyCode::KeyZ if self.modifiers.control_key() => {
-                if self.capture.as_mut().is_some_and(|s| s.annotations.undo()) {
+                if let Some(ref mut session) = self.capture
+                    && session.annotations.undo()
+                {
+                    sync_capture_cursor(session, None);
                     self.request_capture_redraw();
                 }
             }
             KeyCode::KeyY if self.modifiers.control_key() => {
-                if self.capture.as_mut().is_some_and(|s| s.annotations.redo()) {
+                if let Some(ref mut session) = self.capture
+                    && session.annotations.redo()
+                {
+                    sync_capture_cursor(session, None);
                     self.request_capture_redraw();
                 }
             }
@@ -710,6 +717,7 @@ fn handle_tool_left_click(session: &mut CaptureSession, wid: WindowId, tool: Too
             if session.annotations.eraser_object_mode {
                 if let Some(idx) = session.annotations.hit_test_topmost(pt.0, pt.1) {
                     session.annotations.remove_at(idx);
+                    sync_capture_cursor(session, Some(wid));
                 }
             } else {
                 session.annotations.draft = Some(Annotation::EraseStroke { points: vec![pt], width });
@@ -721,12 +729,18 @@ fn handle_tool_left_click(session: &mut CaptureSession, wid: WindowId, tool: Too
             session.annotations.push_add(Annotation::StepNumber { center: pt, number, color, radius: width * 0.5 });
         }
         ToolKind::Text => {
-            session.annotations.active_text = Some(ActiveTextEdit { pos: pt, committed: String::new(), preedit: String::new(), color, font_size: width });
-            if let Some(ov) = session.overlays.get(&wid) {
-                ov.window.set_ime_allowed(true);
-                let (lx, ly) = (pt.0 as i32 - ov.monitor_rect.left, pt.1 as i32 - ov.monitor_rect.top);
-                ov.window.set_ime_cursor_area(PhysicalPosition::new(lx, ly), PhysicalSize::new(200, 32));
-            }
+            begin_text_edit(
+                session,
+                wid,
+                ActiveTextEdit {
+                    pos: pt,
+                    committed: String::new(),
+                    preedit: String::new(),
+                    color,
+                    font_size: width,
+                    editing_index: None,
+                },
+            );
         }
         ToolKind::Pen | ToolKind::Highlighter => {
             session.annotations.draft = Some(Annotation::Freehand { points: vec![pt], color, width, is_highlighter: tool == ToolKind::Highlighter });
@@ -754,7 +768,7 @@ fn handle_tool_left_click(session: &mut CaptureSession, wid: WindowId, tool: Too
                 false
             };
             if finish {
-                session.annotations.commit_active_polyline();
+                session.annotations.commit_active_polyline(false);
             }
         }
         ToolKind::Line | ToolKind::Arrow | ToolKind::Rect | ToolKind::Ellipse => {
@@ -790,8 +804,25 @@ fn handle_tool_left_click(session: &mut CaptureSession, wid: WindowId, tool: Too
     }
 }
 
+fn begin_text_edit(session: &mut CaptureSession, wid: WindowId, edit: ActiveTextEdit) {
+    let pt = edit.pos;
+    session.annotations.active_text = Some(edit);
+    if let Some(ov) = session.overlay(wid) {
+        ov.window.set_ime_allowed(true);
+        let (lx, ly) = (pt.0 as i32 - ov.monitor_rect.left, pt.1 as i32 - ov.monitor_rect.top);
+        ov.window.set_ime_cursor_area(PhysicalPosition::new(lx, ly), PhysicalSize::new(200, 32));
+    }
+    sync_capture_cursor(session, Some(wid));
+}
+
+fn disable_ime_on_overlays(session: &CaptureSession) {
+    for ov in &session.overlays {
+        ov.window.set_ime_allowed(false);
+    }
+}
+
 fn capture_mouse_on_overlay(session: &CaptureSession, wid: WindowId) {
-    if let Some(ov) = session.overlays.get(&wid)
+    if let Some(ov) = session.overlay(wid)
         && let Some(hwnd) = window_hwnd(&ov.window)
     {
         unsafe {
@@ -832,12 +863,74 @@ pub(super) fn is_circle_brush_hover(session: &CaptureSession) -> bool {
         && session.selection.contains(vx, vy)
 }
 
-pub(super) fn sync_capture_cursor_visibility(session: &mut CaptureSession) {
-    let want_hidden = is_circle_brush_hover(session);
-    if want_hidden != session.os_cursor_hidden {
-        session.os_cursor_hidden = want_hidden;
-        for ov in session.overlays.values() {
-            ov.window.set_cursor_visible(!want_hidden);
+pub(super) fn sync_capture_cursor(session: &mut CaptureSession, wid: Option<WindowId>) {
+    let desired = pick_capture_cursor(session);
+    let blank = session.blank_cursor.as_ref();
+    if let Some(id) = wid {
+        if let Some(ov) = session.overlays.iter_mut().find(|ov| ov.window.id() == id) {
+            apply_overlay_cursor(ov, blank, desired);
+        }
+        return;
+    }
+    let (vx, vy) = session.cursor_pos;
+    if let Some(ov) = session.overlays.iter_mut().find(|ov| ov.monitor_rect.contains(vx, vy)) {
+        apply_overlay_cursor(ov, blank, desired);
+    }
+}
+
+fn pick_capture_cursor(session: &CaptureSession) -> CaptureCursor {
+    if session.selection.is_empty() {
+        return CaptureCursor::Icon(CursorIcon::Crosshair);
+    }
+    if matches!(
+        session.annotations.editing_selected.as_ref().map(|e| &e.mode),
+        Some(AnnotationEditMode::Move { .. })
+    ) {
+        return CaptureCursor::Icon(CursorIcon::Move);
+    }
+    let (vx, vy) = session.cursor_pos;
+    if session.toolbar.contains(vx, vy) {
+        return CaptureCursor::Icon(CursorIcon::Pointer);
+    }
+    if is_circle_brush_hover(session) {
+        return CaptureCursor::Blank;
+    }
+    if (session.ocr_overlay.is_some()
+        || session.annotations.active_tool == ToolKind::Text
+        || session.annotations.active_text.is_some())
+        && session.selection.contains(vx, vy)
+    {
+        return CaptureCursor::Icon(CursorIcon::Text);
+    }
+    match session.annotations.active_tool {
+        ToolKind::Line | ToolKind::Arrow | ToolKind::Polyline => CaptureCursor::Icon(CursorIcon::Default),
+        ToolKind::Eraser if session.annotations.eraser_object_mode => CaptureCursor::Icon(CursorIcon::Default),
+        ToolKind::None => {
+            if let Some(handle_icon) = hover_selected_handle_cursor(session, vx as f32, vy as f32) {
+                CaptureCursor::Icon(handle_icon)
+            } else if session.annotations.hit_test_topmost(vx as f32, vy as f32).is_some() {
+                CaptureCursor::Icon(CursorIcon::Pointer)
+            } else if session.lock_selection {
+                CaptureCursor::Icon(CursorIcon::Crosshair)
+            } else {
+                CaptureCursor::Icon(hit_test_selection(session.selection, vx, vy).cursor_icon())
+            }
+        }
+        _ => CaptureCursor::Icon(CursorIcon::Crosshair),
+    }
+}
+
+fn apply_overlay_cursor(ov: &mut CaptureOverlayWindow, blank: Option<&CustomCursor>, cursor: CaptureCursor) {
+    if ov.current_cursor == cursor {
+        return;
+    }
+    ov.current_cursor = cursor;
+    match cursor {
+        CaptureCursor::Icon(icon) => ov.window.set_cursor(icon),
+        CaptureCursor::Blank => {
+            if let Some(blank) = blank {
+                ov.window.set_cursor(Cursor::Custom(blank.clone()));
+            }
         }
     }
 }
@@ -916,8 +1009,7 @@ fn hit_test_selected_handle(session: &CaptureSession, x: f32, y: f32) -> Option<
     let item = session.annotations.items.get(idx)?;
     let scale = session
         .overlays
-        .values()
-        .next()
+        .first()
         .map(|o| o.window.scale_factor().clamp(1.0, 2.5) as f32)
         .unwrap_or(1.0);
     let handle_idx = item.hit_test_control_point(x, y, 8.0 * scale)?;
@@ -940,12 +1032,43 @@ fn hover_selected_handle_cursor(session: &CaptureSession, x: f32, y: f32) -> Opt
                 CursorIcon::NeswResize
             }
         }
-        _ => CursorIcon::Pointer,
+        _ => CursorIcon::Crosshair,
     })
 }
 
+fn is_object_eraser_active(session: &CaptureSession) -> bool {
+    session.annotations.active_tool == ToolKind::Eraser && session.annotations.eraser_object_mode
+}
+
+pub(super) fn is_object_eraser_hover(session: &CaptureSession) -> bool {
+    is_object_eraser_active(session) && hovered_annotation_index(session).is_some()
+}
+
+pub(super) fn hovered_annotation_index(session: &CaptureSession) -> Option<usize> {
+    if session.selection.is_empty()
+        || (session.annotations.active_tool != ToolKind::None && !is_object_eraser_active(session))
+        || session.annotations.active_text.is_some()
+        || session.annotations.editing_selected.is_some()
+        || session.drag.is_some()
+        || session.toolbar_drag.is_some()
+        || session.ocr_overlay.is_some()
+    {
+        return None;
+    }
+    let (vx, vy) = session.cursor_pos;
+    if session.toolbar.contains(vx, vy)
+        || (is_object_eraser_active(session) && !session.selection.contains(vx, vy))
+        || (session.annotations.active_tool == ToolKind::None
+            && hit_test_selected_handle(session, vx as f32, vy as f32).is_some())
+    {
+        return None;
+    }
+    let hit = session.annotations.hit_test_topmost(vx as f32, vy as f32)?;
+    (session.annotations.selected_index != Some(hit)).then_some(hit)
+}
+
 fn apply_toolbar_drag(session: &mut CaptureSession, kind: ToolbarDragKind, vx: i32, vy: i32) {
-    let scale = session.overlays.values().next().map(|o| o.window.scale_factor().clamp(1.0, 2.5) as f32).unwrap_or(1.0);
+    let scale = session.overlays.first().map(|o| o.window.scale_factor().clamp(1.0, 2.5) as f32).unwrap_or(1.0);
     match kind {
         ToolbarDragKind::SizeSlider => {
             if let Some(sl) = session.toolbar.size_slider {
@@ -956,24 +1079,36 @@ fn apply_toolbar_drag(session: &mut CaptureSession, kind: ToolbarDragKind, vx: i
             }
         }
         ToolbarDragKind::ColorSv => {
-            if let Some(ref cp) = session.toolbar.color_picker {
+            if let Some(cp) = session.toolbar.color_picker.clone() {
                 let r = cp.sv_rect;
                 let s = ((vx - r.left) as f32 / (r.width().max(1) as f32)).clamp(0.0, 1.0);
                 let v = 1.0 - ((vy - r.top) as f32 / (r.height().max(1) as f32)).clamp(0.0, 1.0);
                 let h = session.annotations.picker_hsv.0;
+                let needs_layout = session.annotations.custom_color.is_none()
+                    || session.annotations.active_color_idx.is_some();
                 session.annotations.set_hsv_color(h, s, v);
                 let col = session.annotations.current_color();
                 session.annotations.recolor_selected(col);
+                if needs_layout {
+                    recompute_session_toolbar(session);
+                    session.toolbar.color_picker = Some(cp);
+                }
             }
         }
         ToolbarDragKind::ColorHue => {
-            if let Some(ref cp) = session.toolbar.color_picker {
+            if let Some(cp) = session.toolbar.color_picker.clone() {
                 let r = cp.hue_rect;
                 let h = (((vx - r.left) as f32 / (r.width().max(1) as f32)).clamp(0.0, 1.0)) * 360.0;
                 let (_, s, v) = session.annotations.picker_hsv;
+                let needs_layout = session.annotations.custom_color.is_none()
+                    || session.annotations.active_color_idx.is_some();
                 session.annotations.set_hsv_color(h, s, v);
                 let col = session.annotations.current_color();
                 session.annotations.recolor_selected(col);
+                if needs_layout {
+                    recompute_session_toolbar(session);
+                    session.toolbar.color_picker = Some(cp);
+                }
             }
         }
     }

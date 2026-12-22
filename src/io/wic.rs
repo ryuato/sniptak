@@ -2,9 +2,10 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{HGLOBAL, HWND};
 use windows::Win32::Graphics::Imaging::{
-    GUID_ContainerFormatJpeg, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
-    GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
-    WICBitmapEncoderNoCache, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+    GUID_ContainerFormatJpeg, GUID_ContainerFormatPng, GUID_WICPixelFormat24bppBGR,
+    GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeCustom,
+    WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     CreateStreamOnHGlobal, GetHGlobalFromStream, PROPBAG2,
@@ -53,6 +54,13 @@ fn encode_with_container(
     if width == 0 || height == 0 {
         return Err("空图像无法编码".into());
     }
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "图像尺寸溢出".to_string())?;
+    if bgra.len() < expected_len {
+        return Err("图像像素数据不足".into());
+    }
     unsafe {
         let stream: IStream = CreateStreamOnHGlobal(HGLOBAL::default(), true)
             .map_err(|e| crate::format_win_err("创建内存流失败", e))?;
@@ -87,15 +95,29 @@ fn encode_with_container(
             .SetSize(width, height)
             .map_err(|e| crate::format_win_err("设置尺寸失败", e))?;
 
-        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        let mut fmt = if *container == GUID_ContainerFormatJpeg {
+            GUID_WICPixelFormat24bppBGR
+        } else {
+            GUID_WICPixelFormat32bppBGRA
+        };
         frame
             .SetPixelFormat(&mut fmt)
             .map_err(|e| crate::format_win_err("设置像素格式失败", e))?;
 
-        let stride = width * 4;
-        frame
-            .WritePixels(height, stride, bgra)
-            .map_err(|e| crate::format_win_err("写入像素失败", e))?;
+        if fmt == GUID_WICPixelFormat32bppBGRA {
+            let stride = width * 4;
+            frame
+                .WritePixels(height, stride, &bgra[..expected_len])
+                .map_err(|e| crate::format_win_err("写入像素失败", e))?;
+        } else if fmt == GUID_WICPixelFormat24bppBGR {
+            let bgr = convert_bgra_to_bgr(&bgra[..expected_len]);
+            let stride = width * 3;
+            frame
+                .WritePixels(height, stride, &bgr)
+                .map_err(|e| crate::format_win_err("写入像素失败", e))?;
+        } else {
+            return Err("编码器返回了不支持的像素格式".into());
+        }
         frame.Commit().map_err(|e| crate::format_win_err("提交帧失败", e))?;
         encoder
             .Commit()
@@ -112,6 +134,14 @@ fn encode_with_container(
         let _ = GlobalUnlock(hglobal);
         Ok(bytes)
     }
+}
+
+fn convert_bgra_to_bgr(bgra: &[u8]) -> Vec<u8> {
+    let mut bgr = Vec::with_capacity((bgra.len() / 4) * 3);
+    for px in bgra.chunks_exact(4) {
+        bgr.extend_from_slice(&px[..3]);
+    }
+    bgr
 }
 
 /// Decodes PNG/JPEG/BMP bytes into premultiplied BGRA8 pixels `(width, height, pbgra)`.
@@ -255,5 +285,49 @@ pub fn pick_folder(owner: HWND, initial_dir: &Path) -> Option<PathBuf> {
         let path_str = pwstr.to_string().ok()?;
         windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _));
         Some(PathBuf::from(path_str))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Imaging::CLSID_WICImagingFactory2;
+
+    fn create_test_wic() -> IWICImagingFactory {
+        ensure_com_sta();
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory2, None, CLSCTX_INPROC_SERVER).unwrap() }
+    }
+
+    #[test]
+    fn encode_jpeg_preserves_color_and_full_width() {
+        let wic = create_test_wic();
+        let (w, h) = (32u32, 16u32);
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                // Left half pure red, right half pure blue (in BGRA)
+                if x < w / 2 {
+                    bgra.extend_from_slice(&[0, 0, 255, 255]);
+                } else {
+                    bgra.extend_from_slice(&[255, 0, 0, 255]);
+                }
+            }
+        }
+
+        let jpg = encode_jpeg(&wic, w, h, &bgra, 95).expect("JPEG encode failed");
+        let (dw, dh, decoded) = decode_image_to_pbgra(&wic, &jpg).expect("JPEG decode failed");
+        assert_eq!((dw, dh), (w, h));
+
+        // Sample interior of left half (red: B≈0, G≈0, R≈255)
+        let left_idx = ((8 * w + 4) * 4) as usize;
+        assert!(decoded[left_idx] < 20, "left B={}", decoded[left_idx]);
+        assert!(decoded[left_idx + 1] < 20, "left G={}", decoded[left_idx + 1]);
+        assert!(decoded[left_idx + 2] > 235, "left R={}", decoded[left_idx + 2]);
+
+        // Sample interior of right half (blue: B≈255, G≈0, R≈0)
+        let right_idx = ((8 * w + 28) * 4) as usize;
+        assert!(decoded[right_idx] > 235, "right B={}", decoded[right_idx]);
+        assert!(decoded[right_idx + 1] < 20, "right G={}", decoded[right_idx + 1]);
+        assert!(decoded[right_idx + 2] < 20, "right R={}", decoded[right_idx + 2]);
     }
 }

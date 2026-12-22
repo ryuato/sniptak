@@ -11,20 +11,19 @@ mod pin;
 mod settings;
 mod sys;
 
-use std::backtrace::Backtrace;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use winit::event_loop::EventLoop;
 
 use crate::app::SniptakApp;
 use crate::capture::detect::UiaDetectorWorker;
 use crate::config::AppConfig;
 use crate::event::AppEvent;
 use crate::sys::tray_hotkey::{acquire_single_instance, spawn_tray_hotkey_thread};
+use crate::sys::window::EventLoop;
 
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 
@@ -66,8 +65,7 @@ fn install_panic_hook(log_path: PathBuf) {
         } else {
             "non-string panic payload".into()
         };
-        let bt = Backtrace::force_capture();
-        log_error_line("PANIC", &format!("{msg} at {loc}\n{bt}"));
+        log_error_line("PANIC", &format!("{msg} at {loc}"));
     }));
 }
 
@@ -83,14 +81,12 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("sniptak.log"));
     install_panic_hook(log_path);
 
-    let event_loop = EventLoop::<AppEvent>::with_user_event()
-        .build()
-        .expect("create winit event loop");
+    let event_loop = EventLoop::<AppEvent>::new().expect("create event loop");
     let proxy = event_loop.create_proxy();
 
     let tray = spawn_tray_hotkey_thread(proxy.clone(), config.clone());
     let uia_worker = UiaDetectorWorker::spawn(proxy.clone());
 
     let mut app = SniptakApp::new(proxy, tray, uia_worker, config, config_path);
-    let _ = event_loop.run_app(&mut app);
+    event_loop.run_app(&mut app);
 }

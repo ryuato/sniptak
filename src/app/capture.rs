@@ -12,10 +12,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
     SetForegroundWindow,
 };
-use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event_loop::ActiveEventLoop;
-use winit::platform::windows::WindowAttributesExtWindows;
-use winit::window::{CursorIcon, CustomCursor, Window, WindowAttributes, WindowId, WindowLevel};
+use crate::sys::window::{
+    ActiveEventLoop, CursorIcon, PhysicalPosition, PhysicalSize, Window, WindowAttributes, WindowId,
+};
 
 use crate::capture::detect::{TopWindowInfo, UiElementRect, collect_top_windows};
 use crate::capture::{DesktopCapture, PhysRect, capture_all_monitors};
@@ -36,14 +35,11 @@ use crate::pin::window::window_hwnd;
 
 use super::SniptakApp;
 use super::capture_input::{
-    hovered_annotation_index, is_circle_brush_hover, is_object_eraser_hover, sync_capture_cursor,
+    hovered_annotation_index, is_circle_brush_hover, is_object_eraser_hover, is_step_number_hover,
+    sync_capture_cursor,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum CaptureCursor {
-    Icon(CursorIcon),
-    Blank,
-}
+pub(super) type CaptureCursor = CursorIcon;
 
 pub(super) struct CaptureOverlayWindow {
     pub window: Arc<Window>,
@@ -79,7 +75,6 @@ pub(super) struct CaptureSession {
     pub toolbar_drag: Option<ToolbarDragKind>,
     pub ocr_overlay: Option<OcrOverlayState>,
     pub cursor_pos: (i32, i32),
-    pub blank_cursor: Option<CustomCursor>,
     pub held_nudge_dirs: [bool; 4],
     pub magnifier_rgb_mode: bool,
     pub show_cursor: bool,
@@ -130,12 +125,11 @@ impl SniptakApp {
                 .with_title("Sniptak Capture")
                 .with_visible(false)
                 .with_decorations(false)
-                .with_transparent(true)
                 .with_no_redirection_bitmap(true)
                 .with_skip_taskbar(true)
-                .with_window_level(WindowLevel::AlwaysOnTop)
+                .with_always_on_top(true)
                 .with_resizable(false)
-                .with_inner_size(PhysicalSize::new(w, h))
+                .with_physical_size(PhysicalSize::new(w, h))
                 .with_position(PhysicalPosition::new(mon.rect.left, mon.rect.top));
 
             let Ok(window) = event_loop.create_window(attrs) else {
@@ -178,7 +172,7 @@ impl SniptakApp {
                 bg_bitmap,
                 mosaic_bitmap,
                 cursor_bitmap,
-                current_cursor: CaptureCursor::Icon(CursorIcon::Crosshair),
+                current_cursor: CursorIcon::Crosshair,
             });
         }
 
@@ -187,19 +181,15 @@ impl SniptakApp {
             return;
         }
 
-        let annotations = AnnotationStore {
-            mosaic_blur: self.config.mosaic_style == MosaicStyle::Blur,
-            ..Default::default()
-        };
+        let annotations = AnnotationStore::with_tool_widths(
+            self.config.tool_widths,
+            self.config.mosaic_style == MosaicStyle::Blur,
+        );
         let selection = preset_selection.map(|r| r.intersect(&desktop.virtual_bounds)).unwrap_or_default();
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
-
-        let blank_cursor = CustomCursor::from_rgba(vec![0, 0, 0, 0], 1, 1, 0, 0)
-            .ok()
-            .map(|src| event_loop.create_custom_cursor(src));
 
         let mut session = CaptureSession {
             gen_id,
@@ -218,7 +208,6 @@ impl SniptakApp {
             toolbar_drag: None,
             ocr_overlay: None,
             cursor_pos: (pt.x, pt.y),
-            blank_cursor,
             held_nudge_dirs: [false; 4],
             magnifier_rgb_mode: false,
             show_cursor: self.config.capture_cursor,
@@ -253,6 +242,7 @@ impl SniptakApp {
             if !session.selection.is_empty() {
                 self.history.record_selection(session.selection);
             }
+            self.persist_tool_widths(session.annotations.tool_widths);
             drop(session);
             self.capture_closed_at = Some(Instant::now());
         }
@@ -454,6 +444,17 @@ impl SniptakApp {
                     brush_cursor: is_circle_brush_hover(session).then(|| {
                         (session.cursor_pos.0, session.cursor_pos.1, session.annotations.current_stroke_width() * 0.5)
                     }),
+                    step_cursor: is_step_number_hover(session).then(|| {
+                        (
+                            session.cursor_pos.0,
+                            session.cursor_pos.1,
+                            session.annotations.next_step_number,
+                            session.annotations.current_color(),
+                            session.annotations.current_stroke_width() * 0.5,
+                            session.annotations.step_style,
+                            session.annotations.step_letters,
+                        )
+                    }),
                     magnifier_pos,
                     magnifier_rgb_mode: session.magnifier_rgb_mode,
                     magnifier_coords_only: session.drag.is_some() || session.annotations.editing_selected.is_some(),
@@ -541,6 +542,18 @@ impl SniptakApp {
                     session.annotations.eraser_object_mode = obj_mode;
                     recompute_session_toolbar(session);
                     sync_capture_cursor(session, None);
+                }
+                ToolbarAction::SelectStepStyle(style) => {
+                    session.annotations.set_step_style(style);
+                    recompute_session_toolbar(session);
+                }
+                ToolbarAction::ToggleStepLetters => {
+                    session.annotations.toggle_step_letters();
+                    recompute_session_toolbar(session);
+                }
+                ToolbarAction::ResetStepNumber => {
+                    session.annotations.reset_step_number();
+                    recompute_session_toolbar(session);
                 }
                 _ => {}
             }

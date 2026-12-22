@@ -2,6 +2,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::editor::annotation::{ToolKind, ToolWidths};
+
 pub const MOD_ALT_BIT: u32 = 0x0001;
 pub const MOD_CTRL_BIT: u32 = 0x0002;
 pub const MOD_SHIFT_BIT: u32 = 0x0004;
@@ -153,6 +155,7 @@ pub struct AppConfig {
     pub nudge_down_vk: u32,
     pub nudge_left_vk: u32,
     pub nudge_right_vk: u32,
+    pub reset_step_vk: u32,
     pub save_dir: PathBuf,
     pub image_format: ImageFormat,
     pub jpeg_quality: u8,
@@ -165,6 +168,7 @@ pub struct AppConfig {
     pub delay_custom_secs: u8,
     pub theme_mode: ThemeMode,
     pub mosaic_style: MosaicStyle,
+    pub tool_widths: ToolWidths,
     pub autostart: bool,
     pub autostart_admin: bool,
 }
@@ -180,6 +184,7 @@ impl Default for AppConfig {
             nudge_down_vk: 0x53,
             nudge_left_vk: 0x41,
             nudge_right_vk: 0x44,
+            reset_step_vk: 0x52,
             save_dir: default_pictures_dir(),
             image_format: ImageFormat::Png,
             jpeg_quality: 92,
@@ -192,6 +197,7 @@ impl Default for AppConfig {
             delay_custom_secs: DELAY_CUSTOM_DEFAULT_SECS,
             theme_mode: ThemeMode::System,
             mosaic_style: MosaicStyle::Pixelate,
+            tool_widths: ToolWidths::default(),
             autostart: false,
             autostart_admin: false,
         }
@@ -261,6 +267,7 @@ impl AppConfig {
                 ("nudge", "down") => if let Ok(vk) = val.parse() { self.nudge_down_vk = vk; },
                 ("nudge", "left") => if let Ok(vk) = val.parse() { self.nudge_left_vk = vk; },
                 ("nudge", "right") => if let Ok(vk) = val.parse() { self.nudge_right_vk = vk; },
+                ("nudge", "reset_step") => if let Ok(vk) = val.parse() { self.reset_step_vk = vk; },
                 ("general", "save_dir") if !val.is_empty() => self.save_dir = PathBuf::from(val),
                 ("general", "image_format") => self.image_format = ImageFormat::parse(val),
                 ("general", "jpeg_quality") => if let Ok(q) = val.parse::<u8>() { self.jpeg_quality = q.clamp(10, 100); },
@@ -279,6 +286,12 @@ impl AppConfig {
                 ("general", "mosaic_style") => self.mosaic_style = MosaicStyle::parse(val),
                 ("general", "autostart") => self.autostart = parse_bool(val),
                 ("general", "autostart_admin") => self.autostart_admin = parse_bool(val),
+                ("tool_widths", "stroke") => if let Some(w) = parse_finite_f32(val) { self.tool_widths.set(ToolKind::Pen, w); },
+                ("tool_widths", "highlighter") => if let Some(w) = parse_finite_f32(val) { self.tool_widths.set(ToolKind::Highlighter, w); },
+                ("tool_widths", "mosaic") => if let Some(w) = parse_finite_f32(val) { self.tool_widths.set(ToolKind::Mosaic, w); },
+                ("tool_widths", "text") => if let Some(w) = parse_finite_f32(val) { self.tool_widths.set(ToolKind::Text, w); },
+                ("tool_widths", "step_number") => if let Some(w) = parse_finite_f32(val) { self.tool_widths.set(ToolKind::StepNumber, w); },
+                ("tool_widths", "eraser") => if let Some(w) = parse_finite_f32(val) { self.tool_widths.set(ToolKind::Eraser, w); },
                 _ => {}
             }
         }
@@ -287,18 +300,25 @@ impl AppConfig {
     pub fn to_ini(&self) -> String {
         format!(
             "[hotkeys]\r\ncapture={}\r\npin_clipboard={}\r\ntoggle_pins={}\r\nrepeat_capture={}\r\n\r\n\
-             [nudge]\r\nup={}\r\ndown={}\r\nleft={}\r\nright={}\r\n\r\n\
+             [nudge]\r\nup={}\r\ndown={}\r\nleft={}\r\nright={}\r\nreset_step={}\r\n\r\n\
              [general]\r\nsave_dir={}\r\nimage_format={}\r\njpeg_quality={}\r\nnaming_rule={}\r\n\
              auto_save={}\r\ncapture_cursor={}\r\nhide_cursor_hints={}\r\ndelay_enabled={}\r\ndelay_preset={}\r\ndelay_custom_secs={}\r\ntheme_mode={}\r\nmosaic_style={}\r\n\
-             autostart={}\r\nautostart_admin={}\r\n",
+             autostart={}\r\nautostart_admin={}\r\n\r\n\
+             [tool_widths]\r\nstroke={}\r\nhighlighter={}\r\nmosaic={}\r\ntext={}\r\nstep_number={}\r\neraser={}\r\n",
             self.hotkey_capture.serialize(), self.hotkey_pin_clipboard.serialize(),
             self.hotkey_toggle_pins.serialize(), self.hotkey_repeat_capture.serialize(),
-            self.nudge_up_vk, self.nudge_down_vk, self.nudge_left_vk, self.nudge_right_vk,
+            self.nudge_up_vk, self.nudge_down_vk, self.nudge_left_vk, self.nudge_right_vk, self.reset_step_vk,
             self.save_dir.to_string_lossy(), self.image_format.as_str(), self.jpeg_quality,
             self.naming_rule, self.auto_save, self.capture_cursor, self.hide_cursor_hints,
             self.delay_enabled, self.delay_preset.as_str(), self.delay_custom_secs,
             self.theme_mode.as_str(), self.mosaic_style.as_str(), self.autostart,
             self.autostart_admin,
+            format_width(self.tool_widths.stroke),
+            format_width(self.tool_widths.highlighter),
+            format_width(self.tool_widths.mosaic),
+            format_width(self.tool_widths.text),
+            format_width(self.tool_widths.step_number),
+            format_width(self.tool_widths.eraser),
         )
     }
 
@@ -354,4 +374,39 @@ impl AppConfig {
 
 fn parse_bool(s: &str) -> bool {
     matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+fn parse_finite_f32(s: &str) -> Option<f32> {
+    s.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+fn format_width(w: f32) -> String {
+    let s = format!("{w:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_widths_round_trip_and_clamp_in_ini() {
+        let mut cfg = AppConfig::default();
+        cfg.tool_widths.set(ToolKind::Pen, 2.5);
+        cfg.tool_widths.set(ToolKind::Highlighter, 11.25);
+        cfg.tool_widths.set(ToolKind::Mosaic, 42.0);
+        cfg.tool_widths.set(ToolKind::Text, 30.0);
+        cfg.tool_widths.set(ToolKind::StepNumber, 22.0);
+        cfg.tool_widths.set(ToolKind::Eraser, 26.0);
+
+        let ini = cfg.to_ini();
+        let mut loaded = AppConfig::default();
+        loaded.apply_ini(&ini);
+        assert_eq!(loaded.tool_widths, cfg.tool_widths);
+
+        loaded.apply_ini("[tool_widths]\nstroke=999\nmosaic=-5\nhighlighter=NaN\n");
+        assert_eq!(loaded.tool_widths.stroke, 24.0);
+        assert_eq!(loaded.tool_widths.mosaic, 6.0);
+        assert_eq!(loaded.tool_widths.highlighter, 11.25);
+    }
 }

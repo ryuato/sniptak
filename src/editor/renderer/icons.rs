@@ -25,6 +25,7 @@ pub(super) fn draw_button_icon(
     active: bool,
     active_color: ColorRgba,
     custom_color: Option<ColorRgba>,
+    step_letters: bool,
     fg: &ID2D1SolidColorBrush,
     s: f32,
 ) -> Result<()> {
@@ -192,6 +193,42 @@ pub(super) fn draw_button_icon(
             ButtonIcon::MosaicPixel => draw_mosaic_pixel_icon(ctx, cx, cy, fg, s)?,
             ButtonIcon::MosaicBlur => draw_mosaic_blur_icon(gpu, ctx, cx, cy, fg, s)?,
             ButtonIcon::PaletteWheel => draw_palette_wheel_icon(ctx, cx, cy, active_color, s)?,
+            ButtonIcon::StepStyle(step_style) => {
+                super::draw_step_badge(gpu, ctx, cx, cy, 1, active_color, 7.6 * s, step_style, step_letters, 1.0)?;
+            }
+            ButtonIcon::StepLettersMode => {
+                let fmt = super::create_text_format(gpu, "Microsoft YaHei UI", 11.5 * s, true, true)?;
+                let txt = if step_letters { "A" } else { "1" };
+                super::draw_text_str(ctx, txt, &fmt, &rect_f(cx - 10.0 * s, cy - 10.0 * s, cx + 10.0 * s, cy + 10.0 * s), fg);
+            }
+            ButtonIcon::StepReset => {
+                // Counter-clockwise reset arrow with a tiny "1"/"A" hint
+                let r = 5.4 * s;
+                let geo = gpu.d2d_factory.CreatePathGeometry()?;
+                let sink = geo.Open()?;
+                let start = pt2(cx - r * 0.72, cy - r * 0.68);
+                sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+                for deg in [225i32, 270, 315, 360, 405, 450, 495] {
+                    let rad = (deg as f32).to_radians();
+                    sink.AddLine(pt2(cx + r * rad.cos(), cy + r * rad.sin()));
+                }
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                sink.Close()?;
+                ctx.DrawGeometry(&geo, fg, 1.5 * s, &style);
+                stroke_path(
+                    gpu,
+                    ctx,
+                    &[
+                        pt2(start.x - 0.6 * s, start.y - 3.0 * s),
+                        start,
+                        pt2(start.x + 3.0 * s, start.y + 0.3 * s),
+                    ],
+                    false,
+                    fg,
+                    1.5 * s,
+                    &style,
+                )?;
+            }
         }
     }
     Ok(())

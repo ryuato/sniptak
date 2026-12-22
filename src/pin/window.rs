@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -23,10 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Interface, PCWSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
-use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event_loop::ActiveEventLoop;
-use winit::platform::windows::WindowAttributesExtWindows;
-use winit::window::{Window, WindowAttributes, WindowLevel};
+use crate::sys::window::{
+    ActiveEventLoop, PhysicalPosition, PhysicalSize, Window, WindowAttributes,
+};
 
 use crate::capture::PhysRect;
 use crate::editor::renderer::create_text_format;
@@ -80,12 +78,11 @@ impl PinWindow {
             .with_title("Sniptak Pin")
             .with_visible(false)
             .with_decorations(false)
-            .with_transparent(true)
             .with_no_redirection_bitmap(true)
             .with_skip_taskbar(true)
-            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_always_on_top(true)
             .with_resizable(false)
-            .with_inner_size(PhysicalSize::new(win_w, win_h))
+            .with_physical_size(PhysicalSize::new(win_w, win_h))
             .with_position(PhysicalPosition::new(
                 pos.0 - SHADOW_MARGIN,
                 pos.1 - SHADOW_MARGIN,
@@ -138,7 +135,7 @@ impl PinWindow {
     }
 
     pub fn screen_rect(&self) -> PhysRect {
-        let pos = self.window.outer_position().unwrap_or(PhysicalPosition::new(0, 0));
+        let pos = self.window.outer_position();
         let sz = self.window.inner_size();
         PhysRect::new(
             pos.x + SHADOW_MARGIN,
@@ -174,7 +171,7 @@ impl PinWindow {
         let content_h = ((self.orig_h as f32) * self.scale).round().max(32.0) as u32;
         let win_w = content_w + (SHADOW_MARGIN as u32) * 2;
         let win_h = content_h + (SHADOW_MARGIN as u32) * 2;
-        let _ = self.window.request_inner_size(PhysicalSize::new(win_w, win_h));
+        self.window.request_inner_size_physical(PhysicalSize::new(win_w, win_h));
         let _ = self.surface.resize(win_w, win_h);
     }
 
@@ -184,7 +181,7 @@ impl PinWindow {
         self.pre_thumb_scale = 1.0;
         let win_w = self.orig_w + (SHADOW_MARGIN as u32) * 2;
         let win_h = self.orig_h + (SHADOW_MARGIN as u32) * 2;
-        let _ = self.window.request_inner_size(PhysicalSize::new(win_w, win_h));
+        self.window.request_inner_size_physical(PhysicalSize::new(win_w, win_h));
         let _ = self.surface.resize(win_w, win_h);
     }
 
@@ -197,7 +194,7 @@ impl PinWindow {
             self.pre_thumb_scale = self.scale;
             self.thumbnail_mode = true;
             let win_s = THUMB_SIZE + (SHADOW_MARGIN as u32) * 2;
-            let _ = self.window.request_inner_size(PhysicalSize::new(win_s, win_s));
+            self.window.request_inner_size_physical(PhysicalSize::new(win_s, win_s));
             let _ = self.surface.resize(win_s, win_s);
         } else {
             self.thumbnail_mode = false;
@@ -206,14 +203,13 @@ impl PinWindow {
             let content_h = ((self.orig_h as f32) * self.scale).round().max(32.0) as u32;
             let win_w = content_w + (SHADOW_MARGIN as u32) * 2;
             let win_h = content_h + (SHADOW_MARGIN as u32) * 2;
-            let _ = self.window.request_inner_size(PhysicalSize::new(win_w, win_h));
+            self.window.request_inner_size_physical(PhysicalSize::new(win_w, win_h));
             let _ = self.surface.resize(win_w, win_h);
         }
     }
 
     pub fn set_click_through(&mut self, enabled: bool) {
         self.click_through = enabled;
-        let _ = self.window.set_cursor_hittest(!enabled);
         if let Some(hwnd) = self.hwnd() {
             unsafe {
                 let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -475,9 +471,5 @@ pub fn render_text_note_card(
 }
 
 pub fn window_hwnd(window: &Window) -> Option<HWND> {
-    let handle = window.window_handle().ok()?;
-    match handle.as_raw() {
-        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
-        _ => None,
-    }
+    Some(window.hwnd())
 }

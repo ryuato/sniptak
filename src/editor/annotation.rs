@@ -16,6 +16,58 @@ pub enum ToolKind {
     Eraser,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StepStyle {
+    #[default]
+    FilledCircle,
+    SolidCircle,
+    OutlinedCircle,
+    SolidSquare,
+    Plain,
+}
+
+impl StepStyle {
+    pub const ALL: [Self; 5] = [
+        Self::FilledCircle,
+        Self::SolidCircle,
+        Self::OutlinedCircle,
+        Self::SolidSquare,
+        Self::Plain,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FilledCircle => "实心圆（带白边）",
+            Self::SolidCircle => "纯色圆（无边框）",
+            Self::OutlinedCircle => "空心圆",
+            Self::SolidSquare => "圆角方块（无边框）",
+            Self::Plain => "纯字符（无底无框）",
+        }
+    }
+}
+
+pub fn format_step_label(number: u32, letters: bool) -> String {
+    if letters {
+        format_step_letters(number)
+    } else {
+        number.to_string()
+    }
+}
+
+fn format_step_letters(mut n: u32) -> String {
+    if n == 0 {
+        return "A".into();
+    }
+    let mut chars = Vec::new();
+    while n > 0 {
+        n -= 1;
+        chars.push((b'A' + (n % 26) as u8) as char);
+        n /= 26;
+    }
+    chars.reverse();
+    chars.into_iter().collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorRgba {
     pub r: f32,
@@ -58,6 +110,59 @@ pub struct ToolSizeSpec {
     pub labels: [&'static str; 3],
     pub min: f32,
     pub max: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToolWidths {
+    pub stroke: f32,
+    pub highlighter: f32,
+    pub mosaic: f32,
+    pub text: f32,
+    pub step_number: f32,
+    pub eraser: f32,
+}
+
+impl Default for ToolWidths {
+    fn default() -> Self {
+        Self {
+            stroke: tool_size_spec(ToolKind::Pen).presets[1],
+            highlighter: tool_size_spec(ToolKind::Highlighter).presets[1],
+            mosaic: tool_size_spec(ToolKind::Mosaic).presets[1],
+            text: tool_size_spec(ToolKind::Text).presets[1],
+            step_number: tool_size_spec(ToolKind::StepNumber).presets[1],
+            eraser: tool_size_spec(ToolKind::Eraser).presets[1],
+        }
+    }
+}
+
+impl ToolWidths {
+    pub fn get(&self, tool: ToolKind) -> f32 {
+        match tool {
+            ToolKind::Highlighter => self.highlighter,
+            ToolKind::Mosaic => self.mosaic,
+            ToolKind::Text => self.text,
+            ToolKind::StepNumber => self.step_number,
+            ToolKind::Eraser => self.eraser,
+            _ => self.stroke,
+        }
+    }
+
+    pub fn set(&mut self, tool: ToolKind, width: f32) {
+        let spec = tool_size_spec(tool);
+        let clamped = width.clamp(spec.min, spec.max);
+        match tool {
+            ToolKind::Highlighter => self.highlighter = clamped,
+            ToolKind::Mosaic => self.mosaic = clamped,
+            ToolKind::Text => self.text = clamped,
+            ToolKind::StepNumber => self.step_number = clamped,
+            ToolKind::Eraser => self.eraser = clamped,
+            _ => self.stroke = clamped,
+        }
+    }
+}
+
+fn matching_preset_idx(spec: ToolSizeSpec, width: f32) -> Option<usize> {
+    spec.presets.iter().position(|&s| (s - width).abs() < 0.35)
 }
 
 pub const fn tool_size_spec(tool: ToolKind) -> ToolSizeSpec {
@@ -186,6 +291,8 @@ pub enum Annotation {
         number: u32,
         color: ColorRgba,
         radius: f32,
+        style: StepStyle,
+        letters: bool,
     },
     Text {
         pos: (f32, f32),
@@ -504,8 +611,11 @@ pub struct AnnotationStore {
     pub color_picker_open: bool,
     pub active_size_idx: Option<usize>,
     pub stroke_width: f32,
+    pub tool_widths: ToolWidths,
     pub mosaic_blur: bool,
     pub eraser_object_mode: bool,
+    pub step_style: StepStyle,
+    pub step_letters: bool,
     pub next_step_number: u32,
     pub draft: Option<Annotation>,
     pub active_text: Option<ActiveTextEdit>,
@@ -515,7 +625,15 @@ pub struct AnnotationStore {
 
 impl Default for AnnotationStore {
     fn default() -> Self {
+        Self::with_tool_widths(ToolWidths::default(), false)
+    }
+}
+
+impl AnnotationStore {
+    pub fn with_tool_widths(tool_widths: ToolWidths, mosaic_blur: bool) -> Self {
         let initial_color = PALETTE[0];
+        let spec = tool_size_spec(ToolKind::None);
+        let stroke_width = tool_widths.get(ToolKind::None).clamp(spec.min, spec.max);
         Self {
             items: Vec::new(),
             undo_stack: Vec::new(),
@@ -527,19 +645,20 @@ impl Default for AnnotationStore {
             custom_color: None,
             picker_hsv: rgba_to_hsv(initial_color),
             color_picker_open: false,
-            active_size_idx: Some(1),
-            stroke_width: STROKE_SIZES[1],
-            mosaic_blur: false,
+            active_size_idx: matching_preset_idx(spec, stroke_width),
+            stroke_width,
+            tool_widths,
+            mosaic_blur,
             eraser_object_mode: false,
+            step_style: StepStyle::default(),
+            step_letters: false,
             next_step_number: 1,
             draft: None,
             active_text: None,
             editing_selected: None,
         }
     }
-}
 
-impl AnnotationStore {
     pub fn current_color(&self) -> ColorRgba {
         self.active_color
     }
@@ -550,6 +669,13 @@ impl AnnotationStore {
 
     pub fn size_spec(&self) -> ToolSizeSpec {
         tool_size_spec(self.active_tool)
+    }
+
+    fn sync_active_tool_size(&mut self) {
+        let spec = self.size_spec();
+        let width = self.tool_widths.get(self.active_tool).clamp(spec.min, spec.max);
+        self.stroke_width = width;
+        self.active_size_idx = matching_preset_idx(spec, width);
     }
 
     pub fn select_tool(&mut self, kind: ToolKind) {
@@ -565,32 +691,24 @@ impl AnnotationStore {
         ) {
             self.color_picker_open = false;
         }
-        let spec = self.size_spec();
-        if let Some(i) = self.active_size_idx {
-            self.stroke_width = spec.presets[i % spec.presets.len()];
-        } else {
-            self.stroke_width = self.stroke_width.clamp(spec.min, spec.max);
-            self.active_size_idx = spec
-                .presets
-                .iter()
-                .position(|&s| (s - self.stroke_width).abs() < 0.35);
-        }
+        self.sync_active_tool_size();
     }
 
     pub fn set_preset_size(&mut self, idx: usize) {
         let spec = self.size_spec();
         let i = idx % spec.presets.len();
+        let width = spec.presets[i];
+        self.tool_widths.set(self.active_tool, width);
         self.active_size_idx = Some(i);
-        self.stroke_width = spec.presets[i];
+        self.stroke_width = width;
     }
 
     pub fn set_custom_stroke_width(&mut self, width: f32) {
         let spec = self.size_spec();
-        self.stroke_width = width.clamp(spec.min, spec.max);
-        self.active_size_idx = spec
-            .presets
-            .iter()
-            .position(|&s| (s - self.stroke_width).abs() < 0.35);
+        let clamped = width.clamp(spec.min, spec.max);
+        self.tool_widths.set(self.active_tool, clamped);
+        self.stroke_width = clamped;
+        self.active_size_idx = matching_preset_idx(spec, clamped);
     }
 
     pub fn set_preset_color(&mut self, idx: usize) {
@@ -614,6 +732,33 @@ impl AnnotationStore {
             self.active_color = color;
             self.picker_hsv = rgba_to_hsv(color);
         }
+    }
+
+    pub fn set_step_style(&mut self, next_style: StepStyle) {
+        self.step_style = next_style;
+        if let Some(idx) = self.selected_index
+            && let Some(old) = self.items.get(idx).cloned()
+            && let Some(Annotation::StepNumber { style, .. }) = self.items.get_mut(idx)
+        {
+            *style = next_style;
+            self.commit_replace(idx, old);
+        }
+    }
+
+    pub fn toggle_step_letters(&mut self) {
+        self.step_letters = !self.step_letters;
+        let next_letters = self.step_letters;
+        if let Some(idx) = self.selected_index
+            && let Some(old) = self.items.get(idx).cloned()
+            && let Some(Annotation::StepNumber { letters, .. }) = self.items.get_mut(idx)
+        {
+            *letters = next_letters;
+            self.commit_replace(idx, old);
+        }
+    }
+
+    pub fn reset_step_number(&mut self) {
+        self.next_step_number = 1;
     }
 
     pub fn push_add(&mut self, item: Annotation) {
@@ -651,8 +796,11 @@ impl AnnotationStore {
             return false;
         };
         match action.clone() {
-            UndoAction::Add(_) => {
+            UndoAction::Add(item) => {
                 self.items.pop();
+                if let Annotation::StepNumber { number, .. } = item {
+                    self.next_step_number = number;
+                }
             }
             UndoAction::Remove { index, item } => {
                 let idx = index.min(self.items.len());
@@ -675,6 +823,9 @@ impl AnnotationStore {
         };
         match action.clone() {
             UndoAction::Add(item) => {
+                if let Annotation::StepNumber { number, .. } = item {
+                    self.next_step_number = number + 1;
+                }
                 self.items.push(item);
             }
             UndoAction::Remove { index, .. } => {
@@ -908,5 +1059,52 @@ mod tests {
         assert!(store.undo());
         assert_eq!(store.items.len(), 1);
         assert_eq!(store.items[0], sample_text("remove me"));
+    }
+
+    #[test]
+    fn switching_tools_preserves_independent_widths_in_both_directions() {
+        let mut store = AnnotationStore::default();
+
+        store.select_tool(ToolKind::Pen);
+        store.set_custom_stroke_width(1.5);
+        assert_eq!(store.current_stroke_width(), 1.5);
+        assert_eq!(store.active_size_idx, None);
+
+        store.select_tool(ToolKind::Highlighter);
+        assert_eq!(store.current_stroke_width(), 8.0);
+        assert_eq!(store.active_size_idx, Some(1));
+        store.set_custom_stroke_width(11.0);
+        assert_eq!(store.current_stroke_width(), 11.0);
+        assert_eq!(store.active_size_idx, None);
+
+        store.select_tool(ToolKind::Mosaic);
+        assert_eq!(store.current_stroke_width(), 18.0);
+        assert_eq!(store.active_size_idx, Some(1));
+        store.set_custom_stroke_width(42.0);
+        assert_eq!(store.current_stroke_width(), 42.0);
+
+        // Toggle Mosaic off -> None -> back on should not clamp Mosaic to stroke max (24).
+        store.select_tool(ToolKind::Mosaic);
+        assert_eq!(store.active_tool, ToolKind::None);
+        store.select_tool(ToolKind::Mosaic);
+        assert_eq!(store.current_stroke_width(), 42.0);
+
+        // Reverse switching restores each tool's own width.
+        store.select_tool(ToolKind::Highlighter);
+        assert_eq!(store.current_stroke_width(), 11.0);
+        assert_eq!(store.active_size_idx, None);
+
+        store.select_tool(ToolKind::Pen);
+        assert_eq!(store.current_stroke_width(), 1.5);
+        assert_eq!(store.active_size_idx, None);
+
+        // Next capture session initialized with saved tool_widths inherits all values.
+        let mut next = AnnotationStore::with_tool_widths(store.tool_widths, false);
+        next.select_tool(ToolKind::Pen);
+        assert_eq!(next.current_stroke_width(), 1.5);
+        next.select_tool(ToolKind::Highlighter);
+        assert_eq!(next.current_stroke_width(), 11.0);
+        next.select_tool(ToolKind::Mosaic);
+        assert_eq!(next.current_stroke_width(), 42.0);
     }
 }

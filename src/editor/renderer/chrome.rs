@@ -6,7 +6,7 @@ use windows::core::Result;
 
 use crate::capture::PhysRect;
 use crate::editor::annotation::{AnnotationStore, hsv_to_rgba};
-use crate::editor::toolbar::{ButtonIcon, ColorPickerLayout, ToolbarLayout};
+use crate::editor::toolbar::{ButtonIcon, ColorPickerLayout, ToolbarAction, ToolbarLayout};
 use crate::gpu::GpuContext;
 
 use super::{
@@ -64,6 +64,7 @@ pub(super) fn draw_toolbar(
                 btn.active,
                 store.active_color,
                 store.custom_color,
+                store.step_letters,
                 &fg,
                 s,
             )?;
@@ -93,14 +94,54 @@ pub(super) fn draw_toolbar(
             && let Some(btn) = tb.buttons.get(hidx)
             && !btn.tooltip.is_empty()
         {
-            let (tip_w, tip_h) = measure_tooltip_size(btn.tooltip, s);
-            let cx = (btn.rect.left + btn.rect.right) as f32 * 0.5;
-            let tx = (cx - tip_w * 0.5).clamp(mon.left as f32 + 4.0, (mon.right as f32 - tip_w - 4.0).max(mon.left as f32 + 4.0));
-            let mut ty = btn.rect.top as f32 - tip_h - 6.0 * s;
-            if ty < mon.top as f32 + 4.0 {
-                ty = btn.rect.bottom as f32 + 6.0 * s;
+            let step_preview = match btn.action {
+                ToolbarAction::SelectStepStyle(st) => Some((st, store.step_letters)),
+                ToolbarAction::ToggleStepLetters => Some((store.step_style, !store.step_letters)),
+                _ => None,
+            };
+            if let Some((preview_style, preview_letters)) = step_preview {
+                let preview_r = (store.current_stroke_width() * 0.5).clamp(8.0, 32.0);
+                let pad_x = 10.0 * s;
+                let pad_y = 7.0 * s;
+                let gap_x = 8.0 * s;
+                let (label_w, label_h) = measure_tooltip_size(btn.tooltip, s);
+                let badge_d = preview_r * 2.0;
+                let card_w = pad_x * 2.0 + badge_d + gap_x + (label_w - 14.0 * s).max(40.0 * s);
+                let card_h = badge_d.max(label_h) + pad_y * 2.0;
+                let cx = (btn.rect.left + btn.rect.right) as f32 * 0.5;
+                let tx = (cx - card_w * 0.5).clamp(mon.left as f32 + 4.0, (mon.right as f32 - card_w - 4.0).max(mon.left as f32 + 4.0));
+                let mut ty = btn.rect.bottom as f32 + 6.0 * s;
+                if ty + card_h > mon.bottom as f32 - 4.0 {
+                    ty = (btn.rect.top as f32 - card_h - 6.0 * s).max(mon.top as f32 + 4.0);
+                }
+                let card_rr = rr(rect_f(tx, ty, tx + card_w, ty + card_h), 7.0 * s);
+                ctx.FillRoundedRectangle(&card_rr, &panel_bg);
+                ctx.DrawRoundedRectangle(&card_rr, &panel_border, 1.0, None);
+                super::draw_step_badge(
+                    gpu,
+                    ctx,
+                    tx + pad_x + preview_r,
+                    ty + card_h * 0.5,
+                    store.next_step_number,
+                    store.current_color(),
+                    preview_r,
+                    preview_style,
+                    preview_letters,
+                    1.0,
+                )?;
+                let tip_fmt = create_text_format(gpu, "Microsoft YaHei UI", 11.5 * s, false, true)?;
+                let lbl_rect = rect_f(tx + pad_x + badge_d + gap_x, ty, tx + card_w - pad_x * 0.6, ty + card_h);
+                draw_text_str(ctx, btn.tooltip, &tip_fmt, &lbl_rect, &fg);
+            } else {
+                let (tip_w, tip_h) = measure_tooltip_size(btn.tooltip, s);
+                let cx = (btn.rect.left + btn.rect.right) as f32 * 0.5;
+                let tx = (cx - tip_w * 0.5).clamp(mon.left as f32 + 4.0, (mon.right as f32 - tip_w - 4.0).max(mon.left as f32 + 4.0));
+                let mut ty = btn.rect.top as f32 - tip_h - 6.0 * s;
+                if ty < mon.top as f32 + 4.0 {
+                    ty = btn.rect.bottom as f32 + 6.0 * s;
+                }
+                draw_tooltip_pill(gpu, ctx, btn.tooltip, tx, ty, tip_w, tip_h, &panel_bg, &panel_border, &fg, s)?;
             }
-            draw_tooltip_pill(gpu, ctx, btn.tooltip, tx, ty, tip_w, tip_h, &panel_bg, &panel_border, &fg, s)?;
         }
     }
     Ok(())

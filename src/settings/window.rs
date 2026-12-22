@@ -17,11 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SETICON,
 };
 use windows::core::{PCWSTR, w};
-use winit::dpi::LogicalSize;
-use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::{KeyCode, ModifiersState};
-use winit::platform::windows::WindowAttributesExtWindows;
-use winit::window::{Window, WindowAttributes};
+use crate::sys::window::{ActiveEventLoop, LogicalSize, ModifiersState, Window, WindowAttributes};
 
 use crate::config::{
     AppConfig, DELAY_CUSTOM_MAX_SECS, DELAY_CUSTOM_MIN_SECS, DelayPreset, HotkeySpec, ImageFormat,
@@ -79,7 +75,13 @@ impl SettingsTab {
                 c1 + 12.0 + c2
             }
             Self::System => 36.0 + 3.0 * row_h + 10.0,
-            Self::Help => 556.0,
+            Self::Help => {
+                let cards: f64 = HELP_SECTIONS
+                    .iter()
+                    .map(|(_, items)| 46.0 + (items.len() as f64) * 26.0)
+                    .sum();
+                cards + 12.0 * (HELP_SECTIONS.len().saturating_sub(1) as f64) + 4.0
+            }
         };
         (tab_bar + body + status_pad).clamp(SETTINGS_MIN_H, SETTINGS_MAX_H)
     }
@@ -94,7 +96,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("Alt（拖拽选区）", "以中心点对称缩放选区"),
             ("Space（按住拖拽）", "临时整体平移选区，松开后继续调整大小"),
             ("Ctrl（拖动选区）", "8px 磁吸对齐屏幕、窗口及控件边缘"),
-            ("方向键 / 微调键", "1px 微调（支持斜向）；Ctrl+方向键 10px 步进"),
+            ("Ctrl+方向键 / 微调", "方向键加 Ctrl 10px 步进；微调键支持斜向同时按"),
             ("双击选区 / 右键", "双击复制完成；右键逐级返回直至退出"),
         ],
     ),
@@ -108,10 +110,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
     (
         "贴图与便携",
         &[
-            ("滚轮 / 恢复 100%", "无级缩放（15%–800%）；非 1:1 右键可还原"),
-            ("Ctrl + 滚轮", "调节贴图透明度（15%–100%）"),
-            ("左键拖动 / 双击", "自由移动贴图；双击切换 50×50 缩略图模式"),
-            ("鼠标穿透恢复", "穿透后在托盘右键菜单点击「取消鼠标穿透」"),
+            ("滚轮 / Ctrl+滚轮", "滚轮无级缩放（15%–800%）；Ctrl+滚轮调透明度"),
             ("剪贴板直贴", "除图片外，纯文本会自动渲染为便签贴图"),
             ("配置与日志", "config.ini 与 sniptak.log 位于程序同级目录"),
         ],
@@ -169,11 +168,10 @@ impl SettingsWindow {
         let ideal_h = active_tab.ideal_height();
         let attrs = WindowAttributes::default()
             .with_title(concat!("Sniptak 设置 (v", env!("CARGO_PKG_VERSION"), ")"))
-            .with_inner_size(LogicalSize::new(560.0, ideal_h))
+            .with_logical_size(LogicalSize::new(560.0, ideal_h))
             .with_min_inner_size(LogicalSize::new(SETTINGS_MIN_W, SETTINGS_MIN_H))
             .with_max_inner_size(LogicalSize::new(SETTINGS_MAX_W, SETTINGS_MAX_H))
             .with_resizable(true)
-            .with_transparent(true)
             .with_no_redirection_bitmap(true);
 
         let window = Arc::new(
@@ -252,26 +250,26 @@ impl SettingsWindow {
 
     pub fn on_key_pressed(
         &mut self,
-        code: KeyCode,
+        vk: u32,
         mods: ModifiersState,
         cfg: &mut AppConfig,
         tray: &TrayHotkeyHandle,
     ) -> bool {
         if let Some(ref mut buf) = self.delay_input {
-            match code {
-                KeyCode::Escape => {
+            match vk {
+                0x1B => {
                     self.delay_input = None;
                     return false;
                 }
-                KeyCode::Enter | KeyCode::NumpadEnter => {
+                0x0D => {
                     return self.commit_delay_input(cfg, tray);
                 }
-                KeyCode::Backspace => {
+                0x08 => {
                     buf.pop();
                     return false;
                 }
                 _ => {
-                    if let Some(d) = keycode_to_digit(code)
+                    if let Some(d) = vk_to_digit(vk)
                         && buf.len() < 2
                     {
                         buf.push(d);
@@ -280,7 +278,7 @@ impl SettingsWindow {
                 }
             }
         }
-        self.recorder.on_key_pressed(code, mods, cfg, tray)
+        self.recorder.on_key_pressed(vk, mods, cfg, tray)
     }
 
     /// Handles left mouse click at physical pixel `(px, py)`. Returns `true` if config changed.
@@ -323,7 +321,7 @@ impl SettingsWindow {
                     // Adapt window height smoothly to the newly selected tab's content height.
                     let cur_logical_w =
                         (self.surface.width as f64) / self.window.scale_factor().max(1.0);
-                    let _ = self.window.request_inner_size(LogicalSize::new(
+                    self.window.request_inner_size_logical(LogicalSize::new(
                         cur_logical_w.clamp(SETTINGS_MIN_W, SETTINGS_MAX_W),
                         tab.ideal_height(),
                     ));
@@ -557,7 +555,7 @@ impl SettingsWindow {
                     }
                     y += hk_card_h + 12.0 * s;
 
-                    let nudge_card_h = draw_section(y, NudgeKeySlot::ALL.len() as f32, "锚点微调键（方向键始终生效）")?;
+                    let nudge_card_h = draw_section(y, NudgeKeySlot::ALL.len() as f32, "截图内快捷键（方向键始终生效）")?;
                     ry = y + 34.0 * s;
                     for slot in NudgeKeySlot::ALL {
                         draw_row_label(ry, 200.0, slot.label())?;
@@ -820,18 +818,10 @@ fn apply_mica_and_theme(hwnd: HWND, is_dark: bool) -> bool {
     }
 }
 
-fn keycode_to_digit(code: KeyCode) -> Option<char> {
-    match code {
-        KeyCode::Digit0 | KeyCode::Numpad0 => Some('0'),
-        KeyCode::Digit1 | KeyCode::Numpad1 => Some('1'),
-        KeyCode::Digit2 | KeyCode::Numpad2 => Some('2'),
-        KeyCode::Digit3 | KeyCode::Numpad3 => Some('3'),
-        KeyCode::Digit4 | KeyCode::Numpad4 => Some('4'),
-        KeyCode::Digit5 | KeyCode::Numpad5 => Some('5'),
-        KeyCode::Digit6 | KeyCode::Numpad6 => Some('6'),
-        KeyCode::Digit7 | KeyCode::Numpad7 => Some('7'),
-        KeyCode::Digit8 | KeyCode::Numpad8 => Some('8'),
-        KeyCode::Digit9 | KeyCode::Numpad9 => Some('9'),
+fn vk_to_digit(vk: u32) -> Option<char> {
+    match vk {
+        0x30..=0x39 => Some((b'0' + (vk - 0x30) as u8) as char),
+        0x60..=0x69 => Some((b'0' + (vk - 0x60) as u8) as char),
         _ => None,
     }
 }

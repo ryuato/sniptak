@@ -19,10 +19,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows_numerics::Vector2;
-use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
-use winit::platform::windows::WindowAttributesExtWindows;
-use winit::window::{Window, WindowAttributes, WindowLevel};
+use crate::sys::window::{
+    ActiveEventLoop, EventLoopProxy, LogicalSize, PhysicalPosition, Window, WindowAttributes,
+};
 
 use crate::capture::PhysRect;
 use crate::config::ThemeMode;
@@ -75,12 +74,11 @@ impl CountdownSession {
             .with_visible(false)
             .with_active(false)
             .with_decorations(false)
-            .with_transparent(true)
             .with_no_redirection_bitmap(true)
             .with_skip_taskbar(true)
-            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_always_on_top(true)
             .with_resizable(false)
-            .with_inner_size(LogicalSize::new(total_w, total_h));
+            .with_logical_size(LogicalSize::new(total_w, total_h));
 
         let window = Arc::new(
             event_loop

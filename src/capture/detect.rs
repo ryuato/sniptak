@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
 };
 use windows::core::BOOL;
-use winit::event_loop::EventLoopProxy;
+use crate::sys::window::EventLoopProxy;
 
 use crate::capture::PhysRect;
 use crate::event::AppEvent;

@@ -1,4 +1,4 @@
-use winit::keyboard::{KeyCode, ModifiersState};
+use crate::sys::window::ModifiersState;
 
 use crate::config::{
     AppConfig, HotkeySpec, MOD_ALT_BIT, MOD_CTRL_BIT, MOD_SHIFT_BIT, MOD_WIN_BIT,
@@ -66,10 +66,11 @@ pub enum NudgeKeySlot {
     Down,
     Left,
     Right,
+    ResetStep,
 }
 
 impl NudgeKeySlot {
-    pub const ALL: [Self; 4] = [Self::Up, Self::Down, Self::Left, Self::Right];
+    pub const ALL: [Self; 5] = [Self::Up, Self::Down, Self::Left, Self::Right, Self::ResetStep];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -77,6 +78,7 @@ impl NudgeKeySlot {
             Self::Down => "锚点向下微调 (1px)",
             Self::Left => "锚点向左微调 (1px)",
             Self::Right => "锚点向右微调 (1px)",
+            Self::ResetStep => "重置序号从 1 / A 开始",
         }
     }
 
@@ -86,6 +88,7 @@ impl NudgeKeySlot {
             Self::Down => cfg.nudge_down_vk,
             Self::Left => cfg.nudge_left_vk,
             Self::Right => cfg.nudge_right_vk,
+            Self::ResetStep => cfg.reset_step_vk,
         }
     }
 
@@ -95,6 +98,7 @@ impl NudgeKeySlot {
             Self::Down => cfg.nudge_down_vk = vk,
             Self::Left => cfg.nudge_left_vk = vk,
             Self::Right => cfg.nudge_right_vk = vk,
+            Self::ResetStep => cfg.reset_step_vk = vk,
         }
     }
 }
@@ -128,7 +132,7 @@ impl HotkeyRecorder {
         self.active_nudge = Some(slot);
         self.conflict_slot = None;
         self.conflict_nudge = None;
-        self.status_message = Some("请按下单个微调键（如 W/A/S/D，Esc 取消）".into());
+        self.status_message = Some("请按下单个快捷键（如 W/A/S/D/R，Esc 取消）".into());
     }
 
     pub fn cancel(&mut self, cfg: &AppConfig, tray: &TrayHotkeyHandle) {
@@ -143,7 +147,7 @@ impl HotkeyRecorder {
     /// Processes a pressed key while recording. Returns `true` if config changed.
     pub fn on_key_pressed(
         &mut self,
-        code: KeyCode,
+        vk: u32,
         mods: ModifiersState,
         cfg: &mut AppConfig,
         tray: &TrayHotkeyHandle,
@@ -152,13 +156,14 @@ impl HotkeyRecorder {
             return false;
         }
 
-        if code == KeyCode::Escape {
+        if vk == 0x1B {
+            // VK_ESCAPE
             self.cancel(cfg, tray);
             return false;
         }
 
-        // Backspace / Delete while recording clears the hotkey directly
-        if matches!(code, KeyCode::Backspace | KeyCode::Delete) {
+        // Backspace (0x08) / Delete (0x2E) while recording clears the hotkey directly
+        if matches!(vk, 0x08 | 0x2E) {
             if let Some(nudge_slot) = self.active_nudge {
                 nudge_slot.set(cfg, 0);
                 self.active_nudge = None;
@@ -177,24 +182,14 @@ impl HotkeyRecorder {
             }
         }
 
-        // Ignore lone modifier keys
-        if matches!(
-            code,
-            KeyCode::ControlLeft
-                | KeyCode::ControlRight
-                | KeyCode::AltLeft
-                | KeyCode::AltRight
-                | KeyCode::ShiftLeft
-                | KeyCode::ShiftRight
-                | KeyCode::SuperLeft
-                | KeyCode::SuperRight
-        ) {
+        // Ignore lone modifier keys (Shift/Ctrl/Alt/Win + left/right variants)
+        if matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
             return false;
         }
 
-        let Some(vk) = keycode_to_vk(code) else {
+        if !is_recordable_vk(vk) {
             return false;
-        };
+        }
 
         // Recording a local anchor nudge key (single VK): swap if already bound to another direction
         if let Some(nudge_slot) = self.active_nudge {
@@ -265,24 +260,9 @@ impl HotkeyRecorder {
     }
 }
 
-pub fn keycode_to_vk(code: KeyCode) -> Option<u32> {
-    const TABLE: &[(KeyCode, u32)] = &[
-        (KeyCode::KeyA, 0x41), (KeyCode::KeyB, 0x42), (KeyCode::KeyC, 0x43), (KeyCode::KeyD, 0x44),
-        (KeyCode::KeyE, 0x45), (KeyCode::KeyF, 0x46), (KeyCode::KeyG, 0x47), (KeyCode::KeyH, 0x48),
-        (KeyCode::KeyI, 0x49), (KeyCode::KeyJ, 0x4A), (KeyCode::KeyK, 0x4B), (KeyCode::KeyL, 0x4C),
-        (KeyCode::KeyM, 0x4D), (KeyCode::KeyN, 0x4E), (KeyCode::KeyO, 0x4F), (KeyCode::KeyP, 0x50),
-        (KeyCode::KeyQ, 0x51), (KeyCode::KeyR, 0x52), (KeyCode::KeyS, 0x53), (KeyCode::KeyT, 0x54),
-        (KeyCode::KeyU, 0x55), (KeyCode::KeyV, 0x56), (KeyCode::KeyW, 0x57), (KeyCode::KeyX, 0x58),
-        (KeyCode::KeyY, 0x59), (KeyCode::KeyZ, 0x5A),
-        (KeyCode::Digit0, 0x30), (KeyCode::Digit1, 0x31), (KeyCode::Digit2, 0x32), (KeyCode::Digit3, 0x33),
-        (KeyCode::Digit4, 0x34), (KeyCode::Digit5, 0x35), (KeyCode::Digit6, 0x36), (KeyCode::Digit7, 0x37),
-        (KeyCode::Digit8, 0x38), (KeyCode::Digit9, 0x39),
-        (KeyCode::F1, 0x70), (KeyCode::F2, 0x71), (KeyCode::F3, 0x72), (KeyCode::F4, 0x73),
-        (KeyCode::F5, 0x74), (KeyCode::F6, 0x75), (KeyCode::F7, 0x76), (KeyCode::F8, 0x77),
-        (KeyCode::F9, 0x78), (KeyCode::F10, 0x79), (KeyCode::F11, 0x7A), (KeyCode::F12, 0x7B),
-        (KeyCode::PrintScreen, 0x2C), (KeyCode::Insert, 0x2D), (KeyCode::Delete, 0x2E),
-        (KeyCode::Home, 0x24), (KeyCode::End, 0x23), (KeyCode::PageUp, 0x21),
-        (KeyCode::PageDown, 0x22), (KeyCode::Space, 0x20),
-    ];
-    TABLE.iter().find(|&&(k, _)| k == code).map(|&(_, vk)| vk)
+pub fn is_recordable_vk(vk: u32) -> bool {
+    matches!(
+        vk,
+        0x41..=0x5A | 0x30..=0x39 | 0x70..=0x7B | 0x20..=0x24 | 0x2C..=0x2E
+    )
 }

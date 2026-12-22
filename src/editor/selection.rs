@@ -1,4 +1,4 @@
-use winit::window::CursorIcon;
+use crate::sys::window::CursorIcon;
 
 use crate::capture::PhysRect;
 

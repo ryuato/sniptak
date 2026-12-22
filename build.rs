@@ -20,7 +20,7 @@ fn main() {
     let ico_bytes = build_multi_size_ico(&[16, 32, 48, 64, 128]);
     fs::write(&ico_path, ico_bytes).expect("failed to write sniptak.ico");
 
-    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.1.0".into());
+    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.2.0".into());
     let major: u16 = env::var("CARGO_PKG_VERSION_MAJOR").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let minor: u16 = env::var("CARGO_PKG_VERSION_MINOR").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let patch: u16 = env::var("CARGO_PKG_VERSION_PATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -74,6 +74,10 @@ fn main() {
     assert!(status.success(), "rc.exe failed with status {status}");
 
     println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    if env::var("PROFILE").as_deref() == Ok("release") {
+        println!("cargo:rustc-link-arg-bins=/OPT:REF,ICF=10");
+        println!("cargo:rustc-link-arg-bins=/DEBUG:NONE");
+    }
 }
 
 fn find_rc_exe() -> Option<PathBuf> {

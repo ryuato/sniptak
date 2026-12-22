@@ -1,5 +1,5 @@
 use crate::capture::PhysRect;
-use crate::editor::annotation::{Annotation, AnnotationStore, PALETTE, ToolKind};
+use crate::editor::annotation::{Annotation, AnnotationStore, PALETTE, StepStyle, ToolKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarAction {
@@ -18,6 +18,9 @@ pub enum ToolbarAction {
     ToggleColorPicker,
     ToggleMosaicBlur,
     SetEraserObjectMode(bool),
+    SelectStepStyle(StepStyle),
+    ToggleStepLetters,
+    ResetStepNumber,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +51,9 @@ pub enum ButtonIcon {
     MosaicPixel,
     MosaicBlur,
     PaletteWheel,
+    StepStyle(StepStyle),
+    StepLettersMode,
+    StepReset,
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +162,20 @@ pub fn compute_toolbar_layout(
     };
     let show_mosaic_mode = store.active_tool == ToolKind::Mosaic;
     let show_eraser_mode = store.active_tool == ToolKind::Eraser;
+    let selected_step = store
+        .selected_index
+        .and_then(|i| store.items.get(i))
+        .and_then(|a| match a {
+            Annotation::StepNumber { style, letters, .. } => Some((*style, *letters)),
+            _ => None,
+        });
+    let show_step_styles = store.active_tool == ToolKind::StepNumber
+        || (store.active_tool == ToolKind::None && selected_step.is_some());
+    let (active_step_style, active_step_letters) = if store.active_tool == ToolKind::StepNumber {
+        (store.step_style, store.step_letters)
+    } else {
+        selected_step.unwrap_or((store.step_style, store.step_letters))
+    };
     let show_colors = !show_mosaic_mode && !show_eraser_mode;
     let show_size = !show_eraser_mode || !store.eraser_object_mode;
     let style_h = if show_style { (34.0 * s).round() as i32 } else { 0 };
@@ -222,6 +242,12 @@ pub fn compute_toolbar_layout(
         } else {
             0
         };
+        let step_extra = 1 + usize::from(store.active_tool == ToolKind::StepNumber);
+        let step_w = if show_step_styles {
+            ((StepStyle::ALL.len() + step_extra) as i32) * (sub_btn + gap) - gap
+        } else {
+            0
+        };
         let has_custom_color = store.custom_color.is_some();
         let right_w = if show_colors {
             let color_btn_count = PALETTE.len() + 1 + usize::from(has_custom_color);
@@ -233,8 +259,9 @@ pub fn compute_toolbar_layout(
         } else {
             0
         };
-        let mid_div = if left_w > 0 && right_w > 0 { div_w } else { 0 };
-        let st_w = pad * 2 + left_w + mid_div + right_w;
+        let step_div = if left_w > 0 && step_w > 0 { div_w } else { 0 };
+        let mid_div = if (left_w > 0 || step_w > 0) && right_w > 0 { div_w } else { 0 };
+        let st_w = pad * 2 + left_w + step_div + step_w + mid_div + right_w;
         let st_left = main_bar.left.clamp(
             monitor_bounds.left + margin,
             (monitor_bounds.right - st_w - margin).max(monitor_bounds.left + margin),
@@ -259,7 +286,50 @@ pub fn compute_toolbar_layout(
             // Continuous size slider right next to S/M/L presets
             sx += slider_pad;
             size_slider = Some(PhysRect::new(sx, sy, sx + slider_w, sy + sub_btn));
-            sx += slider_w + mid_div;
+            sx += slider_w + if step_w > 0 { step_div } else { mid_div };
+        }
+
+        if show_step_styles {
+            for style in StepStyle::ALL {
+                buttons.push(ToolbarButton {
+                    rect: PhysRect::new(sx, sy, sx + sub_btn, sy + sub_btn),
+                    icon: ButtonIcon::StepStyle(style),
+                    tooltip: style.label(),
+                    action: ToolbarAction::SelectStepStyle(style),
+                    active: active_step_style == style,
+                    accent: false,
+                });
+                sx += sub_btn + gap;
+            }
+            buttons.push(ToolbarButton {
+                rect: PhysRect::new(sx, sy, sx + sub_btn, sy + sub_btn),
+                icon: ButtonIcon::StepLettersMode,
+                tooltip: if active_step_letters {
+                    "字母序号 (A, B, C) — 点击切回数字"
+                } else {
+                    "数字序号 (1, 2, 3) — 点击切换字母"
+                },
+                action: ToolbarAction::ToggleStepLetters,
+                active: active_step_letters,
+                accent: false,
+            });
+            sx += sub_btn + gap;
+            if store.active_tool == ToolKind::StepNumber {
+                buttons.push(ToolbarButton {
+                    rect: PhysRect::new(sx, sy, sx + sub_btn, sy + sub_btn),
+                    icon: ButtonIcon::StepReset,
+                    tooltip: if active_step_letters {
+                        "重置序号从 A 开始"
+                    } else {
+                        "重置序号从 1 开始"
+                    },
+                    action: ToolbarAction::ResetStepNumber,
+                    active: false,
+                    accent: false,
+                });
+                sx += sub_btn + gap;
+            }
+            sx += mid_div - gap;
         }
 
         if show_colors {

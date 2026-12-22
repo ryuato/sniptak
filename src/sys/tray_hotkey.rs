@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{PCSTR, PCWSTR, w};
-use winit::event_loop::EventLoopProxy;
+use crate::sys::window::EventLoopProxy;
 
 use crate::config::{AppConfig, DelayPreset, HotkeySpec, ThemeMode};
 use crate::event::AppEvent;

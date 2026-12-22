@@ -26,7 +26,7 @@ use windows::core::{Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::capture::{DesktopCapture, PhysRect};
-use crate::editor::annotation::AnnotationStore;
+use crate::editor::annotation::{AnnotationStore, ColorRgba, StepStyle, format_step_label};
 use crate::editor::toolbar::ToolbarLayout;
 use crate::gpu::GpuContext;
 use crate::io::ocr::OcrWordBox;
@@ -149,6 +149,7 @@ pub struct EditorRenderParams<'a> {
     pub ocr_overlay: Option<&'a OcrOverlayState>,
     pub cursor_hint: Option<(i32, i32, &'a str)>,
     pub brush_cursor: Option<(i32, i32, f32)>,
+    pub step_cursor: Option<(i32, i32, u32, ColorRgba, f32, StepStyle, bool)>,
     pub magnifier_pos: Option<(i32, i32)>,
     pub magnifier_rgb_mode: bool,
     pub magnifier_coords_only: bool,
@@ -295,6 +296,12 @@ pub fn render_editor_frame(
             && p.monitor_rect.contains(cx, cy)
         {
             draw_brush_cursor(ctx, cx, cy, radius)?;
+        }
+
+        if let Some((cx, cy, number, color, radius, style, letters)) = p.step_cursor
+            && p.monitor_rect.contains(cx, cy)
+        {
+            draw_step_cursor(gpu, ctx, cx, cy, number, color, radius, style, letters)?;
         }
 
         ctx.SetTransform(&Matrix3x2::identity());
@@ -446,6 +453,105 @@ fn draw_brush_cursor(ctx: &ID2D1DeviceContext, cx: i32, cy: i32, radius: f32) ->
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_step_badge(
+    gpu: &GpuContext,
+    ctx: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    number: u32,
+    color: ColorRgba,
+    radius: f32,
+    style: StepStyle,
+    letters: bool,
+    alpha: f32,
+) -> Result<()> {
+    let r = radius.max(5.0);
+    let label = format_step_label(number, letters);
+    let font_scale = match (style == StepStyle::Plain, label.len()) {
+        (true, 0..=1) => 1.55,
+        (true, 2) => 1.25,
+        (true, _) => 0.98,
+        (false, 0..=1) => 1.15,
+        (false, 2) => 0.92,
+        (false, _) => 0.72,
+    };
+    let fmt = create_text_format(gpu, "Microsoft YaHei UI", (r * font_scale).max(7.0), true, true)?;
+    let box_r = if style == StepStyle::Plain { r * 1.4 } else { r };
+    let text_rect = rect_f(cx - box_r, cy - box_r, cx + box_r, cy + box_r);
+    let stroke_w = (r * 0.12).clamp(1.2, 2.5);
+
+    unsafe {
+        let mut col = color.to_d2d();
+        col.a *= alpha;
+        let primary = ctx.CreateSolidColorBrush(&col, None)?;
+        let white = solid_brush(ctx, 1.0, 1.0, 1.0, alpha)?;
+        ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        match style {
+            StepStyle::FilledCircle => {
+                let e = ell(cx, cy, r, r);
+                ctx.FillEllipse(&e, &primary);
+                ctx.DrawEllipse(&e, &white, stroke_w, None);
+                draw_text_str(ctx, &label, &fmt, &text_rect, &white);
+            }
+            StepStyle::SolidCircle => {
+                let e = ell(cx, cy, r, r);
+                ctx.FillEllipse(&e, &primary);
+                draw_text_str(ctx, &label, &fmt, &text_rect, &white);
+            }
+            StepStyle::OutlinedCircle => {
+                let e = ell(cx, cy, r, r);
+                let back = solid_brush(ctx, 1.0, 1.0, 1.0, 0.88 * alpha)?;
+                ctx.FillEllipse(&e, &back);
+                ctx.DrawEllipse(&e, &primary, (r * 0.16).clamp(1.5, 3.2), None);
+                draw_text_str(ctx, &label, &fmt, &text_rect, &primary);
+            }
+            StepStyle::SolidSquare => {
+                let box_rr = rr(rect_f(cx - r, cy - r, cx + r, cy + r), (r * 0.36).max(2.5));
+                ctx.FillRoundedRectangle(&box_rr, &primary);
+                draw_text_str(ctx, &label, &fmt, &text_rect, &white);
+            }
+            StepStyle::Plain => {
+                let shadow = solid_brush(ctx, 0.0, 0.0, 0.0, 0.55 * alpha)?;
+                let sh_rect = rect_f(text_rect.left + 1.0, text_rect.top + 1.0, text_rect.right + 1.0, text_rect.bottom + 1.0);
+                draw_text_str(ctx, &label, &fmt, &sh_rect, &shadow);
+                draw_text_str(ctx, &label, &fmt, &text_rect, &primary);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_step_cursor(
+    gpu: &GpuContext,
+    ctx: &ID2D1DeviceContext,
+    cx: i32,
+    cy: i32,
+    number: u32,
+    color: ColorRgba,
+    radius: f32,
+    style: StepStyle,
+    letters: bool,
+) -> Result<()> {
+    let (x, y) = (cx as f32 + 0.5, cy as f32 + 0.5);
+    let r = radius.max(6.0);
+    if style != StepStyle::Plain {
+        unsafe {
+            let halo = solid_brush(ctx, 0.0, 0.0, 0.0, 0.32)?;
+            ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if style == StepStyle::SolidSquare {
+                let hr = r + 0.75;
+                ctx.DrawRoundedRectangle(&rr(rect_f(x - hr, y - hr, x + hr, y + hr), (hr * 0.36).max(2.5)), &halo, 1.0, None);
+            } else {
+                ctx.DrawEllipse(&ell(x, y, r + 0.75, r + 0.75), &halo, 1.0, None);
+            }
+        }
+    }
+    draw_step_badge(gpu, ctx, x, y, number, color, r, style, letters, 0.82)
 }
 
 /// Builds a downscaled (1/6) box-averaged pixelation bitmap for crisp mosaic rendering.

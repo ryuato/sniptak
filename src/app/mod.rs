@@ -3,16 +3,14 @@ mod capture_input;
 mod countdown;
 
 use std::fs;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::WindowId;
+use crate::sys::window::{
+    ActiveEventLoop, AppHandler, ElementState, EventLoopProxy, ModifiersState, MouseButton,
+    WindowEvent, WindowId,
+};
 
 use crate::capture::PhysRect;
 use crate::capture::detect::{UiaDetectorWorker, query_hover_candidates};
@@ -181,8 +179,15 @@ impl SniptakApp {
         }
     }
 
-    fn save_config(&self) {
+    pub(super) fn save_config(&self) {
         let _ = self.config.save_to_disk(&self.config_path);
+    }
+
+    pub(super) fn persist_tool_widths(&mut self, widths: crate::editor::annotation::ToolWidths) {
+        if self.config.tool_widths != widths {
+            self.config.tool_widths = widths;
+            self.save_config();
+        }
     }
 
     pub(super) fn add_pin_window(&mut self, pin: PinWindow) {
@@ -291,7 +296,7 @@ impl SniptakApp {
                             pin.toggle_thumbnail();
                             pin.window.request_redraw();
                         } else {
-                            let _ = pin.window.drag_window();
+                            pin.window.drag_window();
                         }
                     }
                 }
@@ -302,11 +307,8 @@ impl SniptakApp {
                 }
                 _ => {}
             },
-            WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
-                };
+            WindowEvent::MouseWheel { delta_lines } => {
+                let dy = delta_lines;
                 let ctrl = self.modifiers.control_key();
                 if let Some(pin) = self.pin_mut(wid) {
                     if ctrl {
@@ -317,27 +319,26 @@ impl SniptakApp {
                     pin.window.request_redraw();
                 }
             }
-            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                if let PhysicalKey::Code(code) = event.physical_key {
-                    if self.capture.is_some() {
-                        if code == KeyCode::Escape {
-                            self.close_capture();
-                        }
-                        return;
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m,
+            WindowEvent::KeyboardInput(event) if event.state == ElementState::Pressed => {
+                let vk = event.vk;
+                if self.capture.is_some() {
+                    if vk == 0x1B {
+                        self.close_capture();
                     }
-                    match code {
-                        KeyCode::Escape => {
-                            let recently_closed = self.capture_closed_at.is_some_and(|t| t.elapsed() < Duration::from_millis(350));
-                            if !event.repeat && !recently_closed {
-                                self.capture_closed_at = Some(Instant::now());
-                                self.apply_pin_menu_action(event_loop, wid, PinMenuAction::Close);
-                            }
+                    return;
+                }
+                match vk {
+                    0x1B => {
+                        let recently_closed = self.capture_closed_at.is_some_and(|t| t.elapsed() < Duration::from_millis(350));
+                        if !event.repeat && !recently_closed {
+                            self.capture_closed_at = Some(Instant::now());
+                            self.apply_pin_menu_action(event_loop, wid, PinMenuAction::Close);
                         }
-                        KeyCode::KeyC if self.modifiers.control_key() => self.apply_pin_menu_action(event_loop, wid, PinMenuAction::Copy),
-                        KeyCode::KeyS if self.modifiers.control_key() => self.apply_pin_menu_action(event_loop, wid, PinMenuAction::Save),
-                        _ => {}
                     }
+                    0x43 if self.modifiers.control_key() => self.apply_pin_menu_action(event_loop, wid, PinMenuAction::Copy),
+                    0x53 if self.modifiers.control_key() => self.apply_pin_menu_action(event_loop, wid, PinMenuAction::Save),
+                    _ => {}
                 }
             }
             WindowEvent::CloseRequested => self.apply_pin_menu_action(event_loop, wid, PinMenuAction::Close),
@@ -427,19 +428,15 @@ impl SniptakApp {
                     settings.window.request_redraw();
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta_lines } => {
                 if let Some(ref mut settings) = self.settings {
                     let s = settings.window.scale_factor().clamp(1.0, 2.5) as f32;
-                    let dy = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => y * 36.0 * s,
-                        MouseScrollDelta::PixelDelta(p) => p.y as f32,
-                    };
-                    settings.scroll_by(dy);
+                    settings.scroll_by(delta_lines * 36.0 * s);
                     settings.window.request_redraw();
                 }
             }
-            WindowEvent::CursorMoved { position, .. } => {
-                let (px, py) = (position.x as f32, position.y as f32);
+            WindowEvent::CursorMoved { x, y } => {
+                let (px, py) = (x as f32, y as f32);
                 self.settings_cursor_pos = (px, py);
                 let changed = self.settings.as_mut().is_some_and(|s| {
                     let c = s.on_mouse_move(px, &mut self.config);
@@ -469,17 +466,15 @@ impl SniptakApp {
                     self.save_config();
                 }
             }
-            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                if let PhysicalKey::Code(code) = event.physical_key {
-                    let changed = self.settings.as_mut().is_some_and(|s| {
-                        let c = s.on_key_pressed(code, self.modifiers, &mut self.config, &self.tray);
-                        s.window.request_redraw();
-                        c
-                    });
-                    if changed {
-                        self.save_config();
-                    }
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m,
+            WindowEvent::KeyboardInput(event) if event.state == ElementState::Pressed => {
+                let changed = self.settings.as_mut().is_some_and(|s| {
+                    let c = s.on_key_pressed(event.vk, self.modifiers, &mut self.config, &self.tray);
+                    s.window.request_redraw();
+                    c
+                });
+                if changed {
+                    self.save_config();
                 }
             }
             WindowEvent::CloseRequested => {
@@ -608,8 +603,10 @@ impl SniptakApp {
                 }
             }
             AppEvent::Quit => {
+                if let Some(session) = self.capture.take() {
+                    self.persist_tool_widths(session.annotations.tool_widths);
+                }
                 self.countdown = None;
-                self.capture = None;
                 self.pins.clear();
                 self.settings = None;
                 self.gpu = None;
@@ -641,28 +638,12 @@ impl SniptakApp {
     }
 }
 
-impl ApplicationHandler<AppEvent> for SniptakApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        event_loop.set_control_flow(ControlFlow::Wait);
-    }
-
+impl AppHandler<AppEvent> for SniptakApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
-        let tray = self.tray.clone();
-        if catch_unwind(AssertUnwindSafe(|| self.dispatch_user_event(event_loop, event))).is_err() {
-            crate::log_error_line("RECOVERED", "Recovered from panic in user_event");
-            tray.show_balloon("Sniptak 异常已拦截", "已将详细错误写入 sniptak.log，程序继续运行");
-        }
+        self.dispatch_user_event(event_loop, event);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
-        let tray = self.tray.clone();
-        if catch_unwind(AssertUnwindSafe(|| self.dispatch_window_event(event_loop, window_id, event))).is_err() {
-            if let Some(ref mut session) = self.capture {
-                session.annotations.draft = None;
-                session.drag = None;
-            }
-            crate::log_error_line("RECOVERED", "Recovered from panic in window_event");
-            tray.show_balloon("Sniptak 异常已拦截", "已将详细错误写入 sniptak.log，程序继续运行");
-        }
+        self.dispatch_window_event(event_loop, window_id, event);
     }
 }

@@ -11,6 +11,7 @@ use crate::sys::window::{
 
 use crate::capture::PhysRect;
 use crate::capture::detect::query_hover_candidates;
+use crate::config::ShapeDrawMode;
 use crate::editor::annotation::{
     ActiveTextEdit, Annotation, AnnotationEditMode, SelectedAnnotationEdit, ToolKind, snap_angle_45,
 };
@@ -35,7 +36,7 @@ impl SniptakApp {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::RedrawRequested => self.render_all_capture_overlays(),
+            WindowEvent::RedrawRequested => self.render_capture_overlay(Some(wid)),
             WindowEvent::Resized(new_size) => {
                 if let Some(ref mut session) = self.capture
                     && let Some(ov) = session.overlay_mut(wid)
@@ -143,9 +144,8 @@ impl SniptakApp {
             let vx = mon_rect.left + x.round() as i32;
             let vy = mon_rect.top + y.round() as i32;
             let was_brush = is_circle_brush_hover(session);
-            let was_step = is_step_number_hover(session);
             session.cursor_pos = (vx, vy);
-            if was_brush || is_circle_brush_hover(session) || was_step || is_step_number_hover(session) {
+            if was_brush || is_circle_brush_hover(session) {
                 need_redraw = true;
             }
 
@@ -224,6 +224,7 @@ impl SniptakApp {
             self.uia_worker.request_at_point(gen_id, hwnd_raw, rect, vx, vy);
         }
         if need_redraw {
+            self.sync_step_cursor_if_needed();
             self.request_capture_redraw();
         }
     }
@@ -373,6 +374,7 @@ impl SniptakApp {
         } else if let Some(act) = toolbar_action {
             self.apply_toolbar_action(event_loop, act);
         } else {
+            self.sync_step_cursor_if_needed();
             self.request_capture_redraw();
         }
     }
@@ -408,10 +410,19 @@ impl SniptakApp {
                 session.annotations.commit_replace(edit.index, edit.original);
                 sync_capture_cursor(session, None);
             }
-            if !session.annotations.draft.as_ref().is_some_and(is_click_to_place_draft)
+            if !session.annotations.draft.as_ref().is_some_and(|d| is_click_to_place_draft(d, session.shape_draw_mode))
                 && let Some(draft) = session.annotations.draft.take()
             {
-                session.annotations.push_add(draft);
+                if is_shape_draft(&draft) {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    if is_valid_shape_draft(&draft) {
+                        session.annotations.push_add(draft);
+                    }
+                } else {
+                    session.annotations.push_add(draft);
+                }
             }
         }
         self.request_capture_redraw();
@@ -428,8 +439,12 @@ impl SniptakApp {
                 disable_ime_on_overlays(session);
             } else if matches!(session.annotations.draft, Some(Annotation::Polyline { .. })) {
                 session.annotations.commit_active_polyline(false);
-            } else if session.annotations.draft.is_some() {
-                session.annotations.draft = None;
+            } else if let Some(draft) = session.annotations.draft.take() {
+                if is_shape_draft(&draft) && session.shape_draw_mode == ShapeDrawMode::Drag {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
             } else if session.annotations.active_tool != ToolKind::None {
                 session.annotations.active_tool = ToolKind::None;
                 recompute_session_toolbar(session);
@@ -629,9 +644,13 @@ impl SniptakApp {
         match vk {
             0x1B => {
                 if let Some(ref mut session) = self.capture
-                    && session.annotations.draft.is_some()
+                    && let Some(draft) = session.annotations.draft.take()
                 {
-                    session.annotations.draft = None;
+                    if is_shape_draft(&draft) && session.shape_draw_mode == ShapeDrawMode::Drag {
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                    }
                     self.request_capture_redraw();
                     return;
                 }
@@ -679,6 +698,7 @@ impl SniptakApp {
                     && session.annotations.undo()
                 {
                     sync_capture_cursor(session, None);
+                    self.sync_step_cursor_if_needed();
                     self.request_capture_redraw();
                 }
             }
@@ -687,6 +707,7 @@ impl SniptakApp {
                     && session.annotations.redo()
                 {
                     sync_capture_cursor(session, None);
+                    self.sync_step_cursor_if_needed();
                     self.request_capture_redraw();
                 }
             }
@@ -699,6 +720,7 @@ impl SniptakApp {
                     && session.annotations.active_tool == ToolKind::StepNumber
                 {
                     session.annotations.reset_step_number();
+                    self.sync_step_cursor_if_needed();
                     self.request_capture_redraw();
                 }
             }
@@ -738,7 +760,7 @@ fn handle_tool_left_click(session: &mut CaptureSession, wid: WindowId, tool: Too
                 color,
                 radius: width * 0.5,
                 style: session.annotations.step_style,
-                letters: session.annotations.step_letters,
+                kind: session.annotations.step_kind,
             });
         }
         ToolKind::Text => {
@@ -785,32 +807,32 @@ fn handle_tool_left_click(session: &mut CaptureSession, wid: WindowId, tool: Too
             }
         }
         ToolKind::Line | ToolKind::Arrow | ToolKind::Rect | ToolKind::Ellipse => {
-            let matches_tool = session.annotations.draft.as_ref().is_some_and(|d| {
-                matches!(
-                    (tool, d),
-                    (ToolKind::Line, Annotation::Line { .. })
-                        | (ToolKind::Arrow, Annotation::Arrow { .. })
-                        | (ToolKind::Rect, Annotation::Rect { .. })
-                        | (ToolKind::Ellipse, Annotation::Ellipse { .. })
-                )
-            });
-            if matches_tool && let Some(mut draft) = session.annotations.draft.take() {
-                update_draft_annotation(&mut draft, pt, shift);
-                let valid = match &draft {
-                    Annotation::Line { start, end, .. } | Annotation::Arrow { start, end, .. } => (end.0 - start.0).hypot(end.1 - start.1) >= 2.0,
-                    Annotation::Rect { p1, p2, .. } | Annotation::Ellipse { p1, p2, .. } => (p2.0 - p1.0).abs() >= 2.0 || (p2.1 - p1.1).abs() >= 2.0,
-                    _ => false,
-                };
-                if valid {
-                    session.annotations.push_add(draft);
-                }
-            } else {
-                session.annotations.draft = Some(match tool {
-                    ToolKind::Line => Annotation::Line { start: pt, end: pt, color, width },
-                    ToolKind::Arrow => Annotation::Arrow { start: pt, end: pt, color, width },
-                    ToolKind::Rect => Annotation::Rect { p1: pt, p2: pt, color, width },
-                    _ => Annotation::Ellipse { p1: pt, p2: pt, color, width },
+            if session.shape_draw_mode == ShapeDrawMode::Click {
+                let matches_tool = session.annotations.draft.as_ref().is_some_and(|d| {
+                    matches!(
+                        (tool, d),
+                        (ToolKind::Line, Annotation::Line { .. })
+                            | (ToolKind::Arrow, Annotation::Arrow { .. })
+                            | (ToolKind::Rect, Annotation::Rect { .. })
+                            | (ToolKind::Ellipse, Annotation::Ellipse { .. })
+                    )
                 });
+                if matches_tool && let Some(mut draft) = session.annotations.draft.take() {
+                    update_draft_annotation(&mut draft, pt, shift);
+                    if is_valid_shape_draft(&draft) {
+                        session.annotations.push_add(draft);
+                    }
+                    return;
+                }
+            }
+            session.annotations.draft = Some(match tool {
+                ToolKind::Line => Annotation::Line { start: pt, end: pt, color, width },
+                ToolKind::Arrow => Annotation::Arrow { start: pt, end: pt, color, width },
+                ToolKind::Rect => Annotation::Rect { p1: pt, p2: pt, color, width },
+                _ => Annotation::Ellipse { p1: pt, p2: pt, color, width },
+            });
+            if session.shape_draw_mode == ShapeDrawMode::Drag {
+                capture_mouse_on_overlay(session, wid);
             }
         }
         ToolKind::None => {}
@@ -864,7 +886,7 @@ fn is_shift_pressed(modifiers: ModifiersState) -> bool {
     modifiers.shift_key() || unsafe { (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 }
 }
 
-pub(super) fn is_step_number_hover(session: &CaptureSession) -> bool {
+fn is_step_number_hover(session: &CaptureSession) -> bool {
     let (vx, vy) = session.cursor_pos;
     session.annotations.active_tool == ToolKind::StepNumber
         && session.ocr_overlay.is_none()
@@ -912,8 +934,15 @@ fn pick_capture_cursor(session: &CaptureSession) -> CaptureCursor {
     if session.toolbar.contains(vx, vy) {
         return CursorIcon::Pointer;
     }
-    if is_circle_brush_hover(session) || is_step_number_hover(session) {
+    if is_circle_brush_hover(session) {
         return CursorIcon::Blank;
+    }
+    if is_step_number_hover(session) {
+        return session
+            .step_cursor_cache
+            .as_ref()
+            .map(|c| c.cursor.icon())
+            .unwrap_or(CursorIcon::Crosshair);
     }
     if (session.ocr_overlay.is_some()
         || session.annotations.active_tool == ToolKind::Text
@@ -989,11 +1018,33 @@ fn sync_cursor_to_edited_handle(session: &mut CaptureSession) {
     }
 }
 
-fn is_click_to_place_draft(draft: &Annotation) -> bool {
+fn is_shape_draft(draft: &Annotation) -> bool {
     matches!(
         draft,
-        Annotation::Rect { .. } | Annotation::Ellipse { .. } | Annotation::Line { .. } | Annotation::Arrow { .. } | Annotation::Polyline { .. }
+        Annotation::Rect { .. } | Annotation::Ellipse { .. } | Annotation::Line { .. } | Annotation::Arrow { .. }
     )
+}
+
+fn is_valid_shape_draft(draft: &Annotation) -> bool {
+    match draft {
+        Annotation::Line { start, end, .. } | Annotation::Arrow { start, end, .. } => {
+            (end.0 - start.0).hypot(end.1 - start.1) >= 2.0
+        }
+        Annotation::Rect { p1, p2, .. } | Annotation::Ellipse { p1, p2, .. } => {
+            (p2.0 - p1.0).abs() >= 2.0 || (p2.1 - p1.1).abs() >= 2.0
+        }
+        _ => false,
+    }
+}
+
+fn is_click_to_place_draft(draft: &Annotation, mode: ShapeDrawMode) -> bool {
+    match draft {
+        Annotation::Polyline { .. } => true,
+        Annotation::Rect { .. } | Annotation::Ellipse { .. } | Annotation::Line { .. } | Annotation::Arrow { .. } => {
+            mode == ShapeDrawMode::Click
+        }
+        _ => false,
+    }
 }
 
 fn update_draft_annotation(draft: &mut Annotation, pt: (f32, f32), shift: bool) {

@@ -26,7 +26,7 @@ use windows::core::{Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::capture::{DesktopCapture, PhysRect};
-use crate::editor::annotation::{AnnotationStore, ColorRgba, StepStyle, format_step_label};
+use crate::editor::annotation::{AnnotationStore, ColorRgba, StepKind, StepStyle, format_step_label};
 use crate::editor::toolbar::ToolbarLayout;
 use crate::gpu::GpuContext;
 use crate::io::ocr::OcrWordBox;
@@ -149,7 +149,6 @@ pub struct EditorRenderParams<'a> {
     pub ocr_overlay: Option<&'a OcrOverlayState>,
     pub cursor_hint: Option<(i32, i32, &'a str)>,
     pub brush_cursor: Option<(i32, i32, f32)>,
-    pub step_cursor: Option<(i32, i32, u32, ColorRgba, f32, StepStyle, bool)>,
     pub magnifier_pos: Option<(i32, i32)>,
     pub magnifier_rgb_mode: bool,
     pub magnifier_coords_only: bool,
@@ -296,12 +295,6 @@ pub fn render_editor_frame(
             && p.monitor_rect.contains(cx, cy)
         {
             draw_brush_cursor(ctx, cx, cy, radius)?;
-        }
-
-        if let Some((cx, cy, number, color, radius, style, letters)) = p.step_cursor
-            && p.monitor_rect.contains(cx, cy)
-        {
-            draw_step_cursor(gpu, ctx, cx, cy, number, color, radius, style, letters)?;
         }
 
         ctx.SetTransform(&Matrix3x2::identity());
@@ -465,11 +458,11 @@ pub(super) fn draw_step_badge(
     color: ColorRgba,
     radius: f32,
     style: StepStyle,
-    letters: bool,
+    kind: StepKind,
     alpha: f32,
 ) -> Result<()> {
     let r = radius.max(5.0);
-    let label = format_step_label(number, letters);
+    let label = format_step_label(number, kind);
     let font_scale = match (style == StepStyle::Plain, label.len()) {
         (true, 0..=1) => 1.55,
         (true, 2) => 1.25,
@@ -535,7 +528,7 @@ fn draw_step_cursor(
     color: ColorRgba,
     radius: f32,
     style: StepStyle,
-    letters: bool,
+    kind: StepKind,
 ) -> Result<()> {
     let (x, y) = (cx as f32 + 0.5, cy as f32 + 0.5);
     let r = radius.max(6.0);
@@ -551,7 +544,36 @@ fn draw_step_cursor(
             }
         }
     }
-    draw_step_badge(gpu, ctx, x, y, number, color, r, style, letters, 0.82)
+    draw_step_badge(gpu, ctx, x, y, number, color, r, style, kind, 0.82)
+}
+
+/// Renders the step-number preview badge into an offscreen premultiplied BGRA sprite
+/// for use as a zero-latency native hardware cursor. Returns `(size, hotspot, pbgra)`.
+pub fn render_step_cursor_bgra(
+    gpu: &GpuContext,
+    number: u32,
+    color: ColorRgba,
+    radius: f32,
+    style: StepStyle,
+    kind: StepKind,
+) -> Result<(u32, u32, Vec<u8>)> {
+    let r = radius.max(6.0);
+    let pad = if style == StepStyle::Plain { (r * 0.6).ceil() } else { 4.0 };
+    let half = (r + pad).ceil() as u32;
+    let size = (half * 2 + 1).max(16);
+
+    let ctx = gpu.create_device_context()?;
+    let target = create_target_bitmap(&ctx, size, size)?;
+    unsafe {
+        ctx.SetTarget(&target);
+        ctx.BeginDraw();
+        ctx.SetTransform(&Matrix3x2::identity());
+        ctx.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+        draw_step_cursor(gpu, &ctx, half as i32, half as i32, number, color, r, style, kind)?;
+        ctx.EndDraw(None, None)?;
+    }
+    let pixels = readback_bitmap(&ctx, &target, size, size)?;
+    Ok((size, half, pixels))
 }
 
 /// Builds a downscaled (1/6) box-averaged pixelation bitmap for crisp mosaic rendering.

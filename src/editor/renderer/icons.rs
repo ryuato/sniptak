@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::core::Result;
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::editor::annotation::{ColorRgba, PALETTE, hsv_to_rgba};
+use crate::editor::annotation::{ColorRgba, PALETTE, StepKind, hsv_to_rgba};
 use crate::editor::toolbar::ButtonIcon;
 use crate::gpu::GpuContext;
 
@@ -25,7 +25,7 @@ pub(super) fn draw_button_icon(
     active: bool,
     active_color: ColorRgba,
     custom_color: Option<ColorRgba>,
-    step_letters: bool,
+    step_kind: StepKind,
     fg: &ID2D1SolidColorBrush,
     s: f32,
 ) -> Result<()> {
@@ -194,12 +194,11 @@ pub(super) fn draw_button_icon(
             ButtonIcon::MosaicBlur => draw_mosaic_blur_icon(gpu, ctx, cx, cy, fg, s)?,
             ButtonIcon::PaletteWheel => draw_palette_wheel_icon(ctx, cx, cy, active_color, s)?,
             ButtonIcon::StepStyle(step_style) => {
-                super::draw_step_badge(gpu, ctx, cx, cy, 1, active_color, 7.6 * s, step_style, step_letters, 1.0)?;
+                super::draw_step_badge(gpu, ctx, cx, cy, 1, active_color, 7.6 * s, step_style, step_kind, 1.0)?;
             }
-            ButtonIcon::StepLettersMode => {
-                let fmt = super::create_text_format(gpu, "Microsoft YaHei UI", 11.5 * s, true, true)?;
-                let txt = if step_letters { "A" } else { "1" };
-                super::draw_text_str(ctx, txt, &fmt, &rect_f(cx - 10.0 * s, cy - 10.0 * s, cx + 10.0 * s, cy + 10.0 * s), fg);
+            ButtonIcon::StepKindOption(kind) => {
+                let fmt = super::create_text_format(gpu, "Microsoft YaHei UI", 12.0 * s, active, true)?;
+                super::draw_text_str(ctx, kind.short_label(), &fmt, &rect_f(cx - 10.0 * s, cy - 10.0 * s, cx + 10.0 * s, cy + 10.0 * s), fg);
             }
             ButtonIcon::StepReset => {
                 // Counter-clockwise reset arrow with a tiny "1"/"A" hint

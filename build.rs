@@ -20,10 +20,10 @@ fn main() {
     let ico_bytes = build_multi_size_ico(&[16, 32, 48, 64, 128]);
     fs::write(&ico_path, ico_bytes).expect("failed to write sniptak.ico");
 
-    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.2.0".into());
-    let major: u16 = env::var("CARGO_PKG_VERSION_MAJOR").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
-    let minor: u16 = env::var("CARGO_PKG_VERSION_MINOR").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let patch: u16 = env::var("CARGO_PKG_VERSION_PATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let ver = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION not set");
+    let major: u16 = env::var("CARGO_PKG_VERSION_MAJOR").expect("CARGO_PKG_VERSION_MAJOR not set").parse().expect("invalid major version");
+    let minor: u16 = env::var("CARGO_PKG_VERSION_MINOR").expect("CARGO_PKG_VERSION_MINOR not set").parse().expect("invalid minor version");
+    let patch: u16 = env::var("CARGO_PKG_VERSION_PATCH").expect("CARGO_PKG_VERSION_PATCH not set").parse().expect("invalid patch version");
 
     // Escape backslashes for .rc string literal.
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "\\\\");

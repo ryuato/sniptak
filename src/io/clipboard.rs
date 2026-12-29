@@ -1,11 +1,13 @@
-use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BITMAPINFOHEADER, BITMAPV5HEADER};
+use windows::Win32::Foundation::{GlobalFree, HANDLE};
+use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BI_RGB, BITMAPINFOHEADER, BITMAPV5HEADER};
 use windows::Win32::Graphics::Imaging::IWICImagingFactory;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT};
 use windows::core::w;
 
@@ -26,7 +28,7 @@ fn png_clipboard_format() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("PNG")) }
 }
 
-/// Copies an image to the Windows clipboard in BOTH `CF_DIBV5` and registered `"PNG"` formats.
+/// Copies an image to the Windows clipboard in `CF_DIBV5`, `CF_DIB` (both bottom-up), and `"PNG"` formats.
 pub fn copy_image_to_clipboard(
     width: u32,
     height: u32,
@@ -36,61 +38,106 @@ pub fn copy_image_to_clipboard(
     if width == 0 || height == 0 {
         return Err("空图像无法复制".into());
     }
+    let pixel_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "图像尺寸溢出".to_string())?;
+    if bgra.len() < pixel_bytes {
+        return Err("图像数据长度不足".into());
+    }
+
+    let dibv5_bytes = build_bottom_up_dibv5(width, height, bgra);
+    let dib_bytes = build_bottom_up_dib(width, height, bgra);
+
     unsafe {
         OpenClipboard(None).map_err(|e| format!("打开剪贴板失败: {e}"))?;
         let _ = EmptyClipboard();
 
-        // 1. Write CF_DIBV5 (top-down 32bpp BGRA)
-        let header_size = std::mem::size_of::<BITMAPV5HEADER>();
-        let pixel_bytes = (width as usize) * (height as usize) * 4;
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, header_size + pixel_bytes) {
-            let ptr = GlobalLock(hmem) as *mut u8;
-            if !ptr.is_null() {
-                let hdr = BITMAPV5HEADER {
-                    bV5Size: header_size as u32,
-                    bV5Width: width as i32,
-                    bV5Height: -(height as i32), // top-down
-                    bV5Planes: 1,
-                    bV5BitCount: 32,
-                    bV5Compression: BI_BITFIELDS,
-                    bV5SizeImage: pixel_bytes as u32,
-                    bV5RedMask: 0x00FF_0000,
-                    bV5GreenMask: 0x0000_FF00,
-                    bV5BlueMask: 0x0000_00FF,
-                    bV5AlphaMask: 0xFF00_0000,
-                    bV5CSType: u32::from_be_bytes(*b"sRGB"),
-                    ..Default::default()
-                };
-                std::ptr::copy_nonoverlapping(
-                    &hdr as *const _ as *const u8,
-                    ptr,
-                    header_size,
-                );
-                std::ptr::copy_nonoverlapping(
-                    bgra.as_ptr(),
-                    ptr.add(header_size),
-                    pixel_bytes.min(bgra.len()),
-                );
-                let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(CF_DIBV5.0 as u32, Some(HANDLE(hmem.0)));
-            }
-        }
+        set_clipboard_bytes(CF_DIBV5.0 as u32, &dibv5_bytes);
+        set_clipboard_bytes(CF_DIB.0 as u32, &dib_bytes);
 
-        // 2. Write registered "PNG" format (preserves exact transparency in browsers/design apps)
         let png_fmt = png_clipboard_format();
-        if png_fmt != 0 && !png_bytes.is_empty()
-            && let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, png_bytes.len())
-        {
-            let ptr = GlobalLock(hmem) as *mut u8;
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(png_bytes.as_ptr(), ptr, png_bytes.len());
-                let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(png_fmt, Some(HANDLE(hmem.0)));
-            }
+        if png_fmt != 0 && !png_bytes.is_empty() {
+            set_clipboard_bytes(png_fmt, png_bytes);
         }
 
         let _ = CloseClipboard();
         Ok(())
+    }
+}
+
+unsafe fn set_clipboard_bytes(format: u32, bytes: &[u8]) {
+    if let Ok(hmem) = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) } {
+        let ptr = unsafe { GlobalLock(hmem) } as *mut u8;
+        if !ptr.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                let _ = GlobalUnlock(hmem);
+            }
+            if unsafe { SetClipboardData(format, Some(HANDLE(hmem.0))) }.is_err() {
+                let _ = unsafe { GlobalFree(Some(hmem)) };
+            }
+        } else {
+            let _ = unsafe { GlobalFree(Some(hmem)) };
+        }
+    }
+}
+
+fn build_bottom_up_dibv5(width: u32, height: u32, bgra: &[u8]) -> Vec<u8> {
+    let header_size = std::mem::size_of::<BITMAPV5HEADER>();
+    let row_bytes = (width as usize) * 4;
+    let pixel_bytes = row_bytes * (height as usize);
+    let hdr = BITMAPV5HEADER {
+        bV5Size: header_size as u32,
+        bV5Width: width as i32,
+        bV5Height: height as i32, // bottom-up for compatibility with mstsc clipboard proxy
+        bV5Planes: 1,
+        bV5BitCount: 32,
+        bV5Compression: BI_BITFIELDS,
+        bV5SizeImage: pixel_bytes as u32,
+        bV5RedMask: 0x00FF_0000,
+        bV5GreenMask: 0x0000_FF00,
+        bV5BlueMask: 0x0000_00FF,
+        bV5AlphaMask: 0xFF00_0000,
+        bV5CSType: u32::from_be_bytes(*b"sRGB"),
+        ..Default::default()
+    };
+
+    let mut buf = Vec::with_capacity(header_size + pixel_bytes);
+    let hdr_bytes =
+        unsafe { std::slice::from_raw_parts(&hdr as *const _ as *const u8, header_size) };
+    buf.extend_from_slice(hdr_bytes);
+    append_bgra_bottom_up(&mut buf, bgra, row_bytes, height as usize);
+    buf
+}
+
+fn build_bottom_up_dib(width: u32, height: u32, bgra: &[u8]) -> Vec<u8> {
+    let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
+    let row_bytes = (width as usize) * 4;
+    let pixel_bytes = row_bytes * (height as usize);
+    let hdr = BITMAPINFOHEADER {
+        biSize: header_size as u32,
+        biWidth: width as i32,
+        biHeight: height as i32, // bottom-up for compatibility with mstsc clipboard proxy
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        biSizeImage: pixel_bytes as u32,
+        ..Default::default()
+    };
+
+    let mut buf = Vec::with_capacity(header_size + pixel_bytes);
+    let hdr_bytes =
+        unsafe { std::slice::from_raw_parts(&hdr as *const _ as *const u8, header_size) };
+    buf.extend_from_slice(hdr_bytes);
+    append_bgra_bottom_up(&mut buf, bgra, row_bytes, height as usize);
+    buf
+}
+
+fn append_bgra_bottom_up(dst: &mut Vec<u8>, bgra: &[u8], row_bytes: usize, height: usize) {
+    for y in (0..height).rev() {
+        let start = y * row_bytes;
+        dst.extend_from_slice(&bgra[start..start + row_bytes]);
     }
 }
 
@@ -247,4 +294,54 @@ fn decode_dib_bytes(raw: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         }
     }
     Some((w, h, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bottom_up_dib_and_dibv5_headers_and_roundtrip() {
+        // 2x2 top-down BGRA image:
+        // row 0 (top):    [1,2,3,255], [4,5,6,200]
+        // row 1 (bottom): [7,8,9,128], [10,11,12,255]
+        let bgra: Vec<u8> = vec![
+            1, 2, 3, 255, 4, 5, 6, 200,
+            7, 8, 9, 128, 10, 11, 12, 255,
+        ];
+
+        let dib = build_bottom_up_dib(2, 2, &bgra);
+        let dib_hdr = unsafe { std::ptr::read_unaligned(dib.as_ptr() as *const BITMAPINFOHEADER) };
+        assert_eq!(dib_hdr.biSize, 40);
+        assert_eq!(dib_hdr.biWidth, 2);
+        assert_eq!(dib_hdr.biHeight, 2); // positive = bottom-up
+        assert_eq!(dib_hdr.biBitCount, 32);
+        assert_eq!(dib_hdr.biCompression, BI_RGB.0);
+        // First stored row must be bottom row (row 1)
+        assert_eq!(&dib[40..48], &[7, 8, 9, 128, 10, 11, 12, 255]);
+        assert_eq!(&dib[48..56], &[1, 2, 3, 255, 4, 5, 6, 200]);
+
+        let (w, h, decoded_dib) = decode_dib_bytes(&dib).expect("decode CF_DIB");
+        assert_eq!((w, h), (2, 2));
+        // CF_DIB (40-byte header) forces alpha to 255 on decode
+        assert_eq!(
+            decoded_dib,
+            vec![
+                1, 2, 3, 255, 4, 5, 6, 255,
+                7, 8, 9, 255, 10, 11, 12, 255,
+            ]
+        );
+
+        let dibv5 = build_bottom_up_dibv5(2, 2, &bgra);
+        let v5_hdr = unsafe { std::ptr::read_unaligned(dibv5.as_ptr() as *const BITMAPV5HEADER) };
+        assert_eq!(v5_hdr.bV5Size, 124);
+        assert_eq!(v5_hdr.bV5Width, 2);
+        assert_eq!(v5_hdr.bV5Height, 2); // positive = bottom-up
+        assert_eq!(v5_hdr.bV5BitCount, 32);
+        assert_eq!(v5_hdr.bV5Compression, BI_BITFIELDS);
+
+        let (w, h, decoded_v5) = decode_dib_bytes(&dibv5).expect("decode CF_DIBV5");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(decoded_v5, bgra);
+    }
 }

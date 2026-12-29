@@ -78,7 +78,7 @@ impl NudgeKeySlot {
             Self::Down => "锚点向下微调 (1px)",
             Self::Left => "锚点向左微调 (1px)",
             Self::Right => "锚点向右微调 (1px)",
-            Self::ResetStep => "重置序号从 1 / A 开始",
+            Self::ResetStep => "重置序号从 1 / A / a 开始",
         }
     }
 

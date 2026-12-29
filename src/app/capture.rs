@@ -13,16 +13,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow,
 };
 use crate::sys::window::{
-    ActiveEventLoop, CursorIcon, PhysicalPosition, PhysicalSize, Window, WindowAttributes, WindowId,
+    ActiveEventLoop, CursorIcon, OwnedCursor, PhysicalPosition, PhysicalSize, Window,
+    WindowAttributes, WindowId, create_argb_cursor,
 };
 
 use crate::capture::detect::{TopWindowInfo, UiElementRect, collect_top_windows};
 use crate::capture::{DesktopCapture, PhysRect, capture_all_monitors};
-use crate::config::{ImageFormat, MosaicStyle};
-use crate::editor::annotation::{Annotation, AnnotationStore, ToolKind};
+use crate::config::{ImageFormat, MosaicStyle, ShapeDrawMode};
+use crate::editor::annotation::{Annotation, AnnotationStore, StepKind, StepStyle, ToolKind};
 use crate::editor::renderer::{
     EditorRenderParams, OcrOverlayState, build_mosaic_bitmap, measure_text_size,
-    render_editor_frame, render_export_bgra,
+    render_editor_frame, render_export_bgra, render_step_cursor_bgra,
 };
 use crate::editor::selection::DragSession;
 use crate::editor::toolbar::{ToolbarAction, ToolbarLayout, compute_toolbar_layout, draft_cursor_hint};
@@ -35,11 +36,42 @@ use crate::pin::window::window_hwnd;
 
 use super::SniptakApp;
 use super::capture_input::{
-    hovered_annotation_index, is_circle_brush_hover, is_object_eraser_hover, is_step_number_hover,
-    sync_capture_cursor,
+    hovered_annotation_index, is_circle_brush_hover, is_object_eraser_hover, sync_capture_cursor,
 };
 
 pub(super) type CaptureCursor = CursorIcon;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StepCursorKey {
+    number: u32,
+    color_rgba: [u8; 4],
+    radius_tenths: u16,
+    style: StepStyle,
+    kind: StepKind,
+}
+
+impl StepCursorKey {
+    fn from_store(store: &AnnotationStore) -> Self {
+        let c = store.current_color();
+        Self {
+            number: store.next_step_number,
+            color_rgba: [
+                (c.r * 255.0).round() as u8,
+                (c.g * 255.0).round() as u8,
+                (c.b * 255.0).round() as u8,
+                (c.a * 255.0).round() as u8,
+            ],
+            radius_tenths: ((store.current_stroke_width() * 0.5).clamp(6.0, 64.0) * 10.0).round() as u16,
+            style: store.step_style,
+            kind: store.step_kind,
+        }
+    }
+}
+
+pub(super) struct StepCursorCache {
+    pub key: StepCursorKey,
+    pub cursor: OwnedCursor,
+}
 
 pub(super) struct CaptureOverlayWindow {
     pub window: Arc<Window>,
@@ -78,8 +110,11 @@ pub(super) struct CaptureSession {
     pub held_nudge_dirs: [bool; 4],
     pub magnifier_rgb_mode: bool,
     pub show_cursor: bool,
+    pub shape_draw_mode: ShapeDrawMode,
     pub last_click_time: Option<Instant>,
     pub last_click_pos: (i32, i32),
+    /// Kept after `overlays` so overlay windows drop before freeing the native `HCURSOR`.
+    pub step_cursor_cache: Option<StepCursorCache>,
 }
 
 impl CaptureSession {
@@ -211,8 +246,10 @@ impl SniptakApp {
             held_nudge_dirs: [false; 4],
             magnifier_rgb_mode: false,
             show_cursor: self.config.capture_cursor,
+            shape_draw_mode: self.config.shape_draw_mode,
             last_click_time: None,
             last_click_pos: (0, 0),
+            step_cursor_cache: None,
         };
         recompute_session_toolbar(&mut session);
         self.capture = Some(session);
@@ -381,7 +418,48 @@ impl SniptakApp {
         });
     }
 
+    pub(super) fn sync_step_cursor_if_needed(&mut self) {
+        let (Some(gpu), Some(session)) = (self.gpu.as_ref(), self.capture.as_mut()) else {
+            return;
+        };
+        if session.annotations.active_tool != ToolKind::StepNumber {
+            return;
+        }
+        let key = StepCursorKey::from_store(&session.annotations);
+        if session.step_cursor_cache.as_ref().is_some_and(|c| c.key == key) {
+            return;
+        }
+        let Ok((size, hotspot, pbgra)) = render_step_cursor_bgra(
+            gpu,
+            session.annotations.next_step_number,
+            session.annotations.current_color(),
+            session.annotations.current_stroke_width() * 0.5,
+            session.annotations.step_style,
+            session.annotations.step_kind,
+        ) else {
+            return;
+        };
+        let Some(cursor) = create_argb_cursor(size, size, hotspot, hotspot, &pbgra) else {
+            return;
+        };
+        let prev = session.step_cursor_cache.replace(StepCursorCache { key, cursor });
+        if let Some(old_icon) = prev.as_ref().map(|c| c.cursor.icon()) {
+            for ov in &mut session.overlays {
+                if ov.current_cursor == old_icon {
+                    ov.current_cursor = CursorIcon::Default;
+                    ov.window.set_cursor(CursorIcon::Default);
+                }
+            }
+        }
+        sync_capture_cursor(session, None);
+        drop(prev);
+    }
+
     pub(super) fn render_all_capture_overlays(&mut self) {
+        self.render_capture_overlay(None);
+    }
+
+    pub(super) fn render_capture_overlay(&mut self, target_wid: Option<WindowId>) {
         if let (Some(gpu), Some(session)) = (self.gpu.as_ref(), self.capture.as_mut()) {
             for item in &mut session.annotations.items {
                 if let Annotation::Text { text, font_size, measured_size, .. } = item
@@ -417,12 +495,17 @@ impl SniptakApp {
                         .annotations
                         .draft
                         .as_ref()
-                        .and_then(draft_cursor_hint)
+                        .and_then(|d| draft_cursor_hint(d, session.shape_draw_mode))
                         .or_else(|| is_object_eraser_hover(session).then_some("点击擦除"))
                         .map(|text| (session.cursor_pos.0, session.cursor_pos.1, text))
                 })
                 .flatten();
             for ov in &session.overlays {
+                if let Some(wid) = target_wid
+                    && ov.window.id() != wid
+                {
+                    continue;
+                }
                 let cursor_bitmap = session
                     .show_cursor
                     .then(|| ov.cursor_bitmap.as_ref().zip(session.desktop.cursor.as_ref().map(|c| c.rect)))
@@ -443,17 +526,6 @@ impl SniptakApp {
                     cursor_hint,
                     brush_cursor: is_circle_brush_hover(session).then(|| {
                         (session.cursor_pos.0, session.cursor_pos.1, session.annotations.current_stroke_width() * 0.5)
-                    }),
-                    step_cursor: is_step_number_hover(session).then(|| {
-                        (
-                            session.cursor_pos.0,
-                            session.cursor_pos.1,
-                            session.annotations.next_step_number,
-                            session.annotations.current_color(),
-                            session.annotations.current_stroke_width() * 0.5,
-                            session.annotations.step_style,
-                            session.annotations.step_letters,
-                        )
                     }),
                     magnifier_pos,
                     magnifier_rgb_mode: session.magnifier_rgb_mode,
@@ -547,8 +619,8 @@ impl SniptakApp {
                     session.annotations.set_step_style(style);
                     recompute_session_toolbar(session);
                 }
-                ToolbarAction::ToggleStepLetters => {
-                    session.annotations.toggle_step_letters();
+                ToolbarAction::SelectStepKind(kind) => {
+                    session.annotations.set_step_kind(kind);
                     recompute_session_toolbar(session);
                 }
                 ToolbarAction::ResetStepNumber => {
@@ -558,6 +630,7 @@ impl SniptakApp {
                 _ => {}
             }
         }
+        self.sync_step_cursor_if_needed();
         self.request_capture_redraw();
     }
 }
@@ -584,6 +657,7 @@ pub(super) fn recompute_session_toolbar(session: &mut CaptureSession) {
         &session.annotations,
         session.show_cursor,
         session.ocr_overlay.is_some(),
+        session.shape_draw_mode,
     );
 }
 

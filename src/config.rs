@@ -116,6 +116,22 @@ impl MosaicStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeDrawMode {
+    Click,
+    Drag,
+}
+
+impl ShapeDrawMode {
+    pub fn as_str(&self) -> &'static str {
+        match self { Self::Click => "click", Self::Drag => "drag" }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() { "drag" => Self::Drag, _ => Self::Click }
+    }
+}
+
 pub const DELAY_CUSTOM_MIN_SECS: u8 = 1;
 pub const DELAY_CUSTOM_MAX_SECS: u8 = 60;
 pub const DELAY_CUSTOM_DEFAULT_SECS: u8 = 10;
@@ -168,6 +184,7 @@ pub struct AppConfig {
     pub delay_custom_secs: u8,
     pub theme_mode: ThemeMode,
     pub mosaic_style: MosaicStyle,
+    pub shape_draw_mode: ShapeDrawMode,
     pub tool_widths: ToolWidths,
     pub autostart: bool,
     pub autostart_admin: bool,
@@ -197,6 +214,7 @@ impl Default for AppConfig {
             delay_custom_secs: DELAY_CUSTOM_DEFAULT_SECS,
             theme_mode: ThemeMode::System,
             mosaic_style: MosaicStyle::Pixelate,
+            shape_draw_mode: ShapeDrawMode::Click,
             tool_widths: ToolWidths::default(),
             autostart: false,
             autostart_admin: false,
@@ -284,6 +302,7 @@ impl AppConfig {
                 }
                 ("general", "theme_mode") => self.theme_mode = ThemeMode::parse(val),
                 ("general", "mosaic_style") => self.mosaic_style = MosaicStyle::parse(val),
+                ("general", "shape_draw_mode") => self.shape_draw_mode = ShapeDrawMode::parse(val),
                 ("general", "autostart") => self.autostart = parse_bool(val),
                 ("general", "autostart_admin") => self.autostart_admin = parse_bool(val),
                 ("tool_widths", "stroke") => if let Some(w) = parse_finite_f32(val) { self.tool_widths.set(ToolKind::Pen, w); },
@@ -302,7 +321,7 @@ impl AppConfig {
             "[hotkeys]\r\ncapture={}\r\npin_clipboard={}\r\ntoggle_pins={}\r\nrepeat_capture={}\r\n\r\n\
              [nudge]\r\nup={}\r\ndown={}\r\nleft={}\r\nright={}\r\nreset_step={}\r\n\r\n\
              [general]\r\nsave_dir={}\r\nimage_format={}\r\njpeg_quality={}\r\nnaming_rule={}\r\n\
-             auto_save={}\r\ncapture_cursor={}\r\nhide_cursor_hints={}\r\ndelay_enabled={}\r\ndelay_preset={}\r\ndelay_custom_secs={}\r\ntheme_mode={}\r\nmosaic_style={}\r\n\
+             auto_save={}\r\ncapture_cursor={}\r\nhide_cursor_hints={}\r\ndelay_enabled={}\r\ndelay_preset={}\r\ndelay_custom_secs={}\r\ntheme_mode={}\r\nmosaic_style={}\r\nshape_draw_mode={}\r\n\
              autostart={}\r\nautostart_admin={}\r\n\r\n\
              [tool_widths]\r\nstroke={}\r\nhighlighter={}\r\nmosaic={}\r\ntext={}\r\nstep_number={}\r\neraser={}\r\n",
             self.hotkey_capture.serialize(), self.hotkey_pin_clipboard.serialize(),
@@ -311,7 +330,7 @@ impl AppConfig {
             self.save_dir.to_string_lossy(), self.image_format.as_str(), self.jpeg_quality,
             self.naming_rule, self.auto_save, self.capture_cursor, self.hide_cursor_hints,
             self.delay_enabled, self.delay_preset.as_str(), self.delay_custom_secs,
-            self.theme_mode.as_str(), self.mosaic_style.as_str(), self.autostart,
+            self.theme_mode.as_str(), self.mosaic_style.as_str(), self.shape_draw_mode.as_str(), self.autostart,
             self.autostart_admin,
             format_width(self.tool_widths.stroke),
             format_width(self.tool_widths.highlighter),
@@ -408,5 +427,16 @@ mod tests {
         assert_eq!(loaded.tool_widths.stroke, 24.0);
         assert_eq!(loaded.tool_widths.mosaic, 6.0);
         assert_eq!(loaded.tool_widths.highlighter, 11.25);
+    }
+
+    #[test]
+    fn shape_draw_mode_round_trips_in_ini() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.shape_draw_mode, ShapeDrawMode::Click);
+        cfg.shape_draw_mode = ShapeDrawMode::Drag;
+        let ini = cfg.to_ini();
+        let mut loaded = AppConfig::default();
+        loaded.apply_ini(&ini);
+        assert_eq!(loaded.shape_draw_mode, ShapeDrawMode::Drag);
     }
 }

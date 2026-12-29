@@ -132,8 +132,8 @@ fn draw_single_annotation(
                 let e = ell((p1.0 + p2.0) * 0.5, (p1.1 + p2.1) * 0.5, (p2.0 - p1.0).abs() * 0.5, (p2.1 - p1.1).abs() * 0.5);
                 ctx.DrawEllipse(&e, &brush, *width, None);
             }
-            Annotation::StepNumber { center, number, color, radius, style, letters } => {
-                super::draw_step_badge(gpu, ctx, center.0, center.1, *number, *color, *radius, *style, *letters, 1.0)?;
+            Annotation::StepNumber { center, number, color, radius, style, kind } => {
+                super::draw_step_badge(gpu, ctx, center.0, center.1, *number, *color, *radius, *style, *kind, 1.0)?;
             }
             Annotation::Text { pos, text, color, font_size, .. } => {
                 let fmt = create_text_format(gpu, "Microsoft YaHei UI", *font_size, true, false)?;

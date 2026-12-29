@@ -46,22 +46,58 @@ impl StepStyle {
     }
 }
 
-pub fn format_step_label(number: u32, letters: bool) -> String {
-    if letters {
-        format_step_letters(number)
-    } else {
-        number.to_string()
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StepKind {
+    #[default]
+    Number,
+    UpperLetter,
+    LowerLetter,
+}
+
+impl StepKind {
+    pub const ALL: [Self; 3] = [Self::Number, Self::UpperLetter, Self::LowerLetter];
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Number => "1",
+            Self::UpperLetter => "A",
+            Self::LowerLetter => "a",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Number => "数字序号 (1, 2, 3)",
+            Self::UpperLetter => "大写字母序号 (A, B, C)",
+            Self::LowerLetter => "小写字母序号 (a, b, c)",
+        }
+    }
+
+    pub const fn reset_label(self) -> &'static str {
+        match self {
+            Self::Number => "重置序号从 1 开始",
+            Self::UpperLetter => "重置序号从 A 开始",
+            Self::LowerLetter => "重置序号从 a 开始",
+        }
     }
 }
 
-fn format_step_letters(mut n: u32) -> String {
+pub fn format_step_label(number: u32, kind: StepKind) -> String {
+    match kind {
+        StepKind::Number => number.to_string(),
+        StepKind::UpperLetter => format_step_letters(number, b'A'),
+        StepKind::LowerLetter => format_step_letters(number, b'a'),
+    }
+}
+
+fn format_step_letters(mut n: u32, base: u8) -> String {
     if n == 0 {
-        return "A".into();
+        return (base as char).to_string();
     }
     let mut chars = Vec::new();
     while n > 0 {
         n -= 1;
-        chars.push((b'A' + (n % 26) as u8) as char);
+        chars.push((base + (n % 26) as u8) as char);
         n /= 26;
     }
     chars.reverse();
@@ -292,7 +328,7 @@ pub enum Annotation {
         color: ColorRgba,
         radius: f32,
         style: StepStyle,
-        letters: bool,
+        kind: StepKind,
     },
     Text {
         pos: (f32, f32),
@@ -615,7 +651,7 @@ pub struct AnnotationStore {
     pub mosaic_blur: bool,
     pub eraser_object_mode: bool,
     pub step_style: StepStyle,
-    pub step_letters: bool,
+    pub step_kind: StepKind,
     pub next_step_number: u32,
     pub draft: Option<Annotation>,
     pub active_text: Option<ActiveTextEdit>,
@@ -651,7 +687,7 @@ impl AnnotationStore {
             mosaic_blur,
             eraser_object_mode: false,
             step_style: StepStyle::default(),
-            step_letters: false,
+            step_kind: StepKind::default(),
             next_step_number: 1,
             draft: None,
             active_text: None,
@@ -745,14 +781,13 @@ impl AnnotationStore {
         }
     }
 
-    pub fn toggle_step_letters(&mut self) {
-        self.step_letters = !self.step_letters;
-        let next_letters = self.step_letters;
+    pub fn set_step_kind(&mut self, next_kind: StepKind) {
+        self.step_kind = next_kind;
         if let Some(idx) = self.selected_index
             && let Some(old) = self.items.get(idx).cloned()
-            && let Some(Annotation::StepNumber { letters, .. }) = self.items.get_mut(idx)
+            && let Some(Annotation::StepNumber { kind, .. }) = self.items.get_mut(idx)
         {
-            *letters = next_letters;
+            *kind = next_kind;
             self.commit_replace(idx, old);
         }
     }
@@ -1106,5 +1141,17 @@ mod tests {
         assert_eq!(next.current_stroke_width(), 11.0);
         next.select_tool(ToolKind::Mosaic);
         assert_eq!(next.current_stroke_width(), 42.0);
+    }
+
+    #[test]
+    fn format_step_label_supports_number_upper_and_lower() {
+        assert_eq!(format_step_label(1, StepKind::Number), "1");
+        assert_eq!(format_step_label(27, StepKind::Number), "27");
+        assert_eq!(format_step_label(1, StepKind::UpperLetter), "A");
+        assert_eq!(format_step_label(26, StepKind::UpperLetter), "Z");
+        assert_eq!(format_step_label(27, StepKind::UpperLetter), "AA");
+        assert_eq!(format_step_label(1, StepKind::LowerLetter), "a");
+        assert_eq!(format_step_label(26, StepKind::LowerLetter), "z");
+        assert_eq!(format_step_label(27, StepKind::LowerLetter), "aa");
     }
 }

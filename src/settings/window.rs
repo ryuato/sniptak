@@ -21,7 +21,7 @@ use crate::sys::window::{ActiveEventLoop, LogicalSize, ModifiersState, Window, W
 
 use crate::config::{
     AppConfig, DELAY_CUSTOM_MAX_SECS, DELAY_CUSTOM_MIN_SECS, DelayPreset, HotkeySpec, ImageFormat,
-    ThemeMode, vk_to_name,
+    ShapeDrawMode, ThemeMode, vk_to_name,
 };
 use crate::gpu::{GpuContext, GpuSurface};
 use crate::io::wic;
@@ -70,7 +70,7 @@ impl SettingsTab {
                 c1 + 12.0 + c2
             }
             Self::Capture => {
-                let c1 = 36.0 + 6.0 * row_h + 10.0;
+                let c1 = 36.0 + 7.0 * row_h + 10.0;
                 let c2 = 36.0 + 3.0 * row_h + 10.0;
                 c1 + 12.0 + c2
             }
@@ -126,6 +126,7 @@ enum ControlAction {
     ClearNudge(NudgeKeySlot),
     PickFolder,
     SetFormat(ImageFormat),
+    SetShapeDrawMode(ShapeDrawMode),
     SetTheme(ThemeMode),
     ToggleCaptureCursor,
     ToggleHideCursorHints,
@@ -368,6 +369,10 @@ impl SettingsWindow {
                 cfg.image_format = fmt;
                 true
             }
+            ControlAction::SetShapeDrawMode(mode) => {
+                cfg.shape_draw_mode = mode;
+                true
+            }
             ControlAction::SetTheme(mode) => {
                 cfg.theme_mode = mode;
                 tray.set_theme_mode(mode);
@@ -577,7 +582,7 @@ impl SettingsWindow {
                 }
 
                 SettingsTab::Capture => {
-                    let out_card_h = draw_section(y, 6.0, "截图与保存")?;
+                    let out_card_h = draw_section(y, 7.0, "截图与保存")?;
                     let mut ry = y + 34.0 * s;
 
                     draw_row_label(ry, 90.0, "保存目录")?;
@@ -601,6 +606,15 @@ impl SettingsWindow {
                     let sl_r = UiRect::new(pad + cw - 170.0 * s - 14.0 * s, ry + 5.0 * s, 170.0 * s, 22.0 * s);
                     draw_slider(ctx, sl_r, (cfg.jpeg_quality as f32 - 10.0) / 90.0, &pal)?;
                     self.hit_targets.push((sl_r, ControlAction::QualitySlider(sl_r)));
+                    ry += row_h;
+
+                    draw_row_label(ry, 220.0, "图形绘制方式（矩形/圆/线/箭头）")?;
+                    let r_drag = UiRect::new(pad + cw - seg_w - 14.0 * s, ry + 3.0 * s, seg_w, 26.0 * s);
+                    let r_click = UiRect::new(r_drag.x - seg_w - 6.0 * s, ry + 3.0 * s, seg_w, 26.0 * s);
+                    draw_pill_button(gpu, ctx, r_click, "点击", cfg.shape_draw_mode == ShapeDrawMode::Click, false, &pal, s)?;
+                    draw_pill_button(gpu, ctx, r_drag, "拖动", cfg.shape_draw_mode == ShapeDrawMode::Drag, false, &pal, s)?;
+                    self.hit_targets.push((r_click, ControlAction::SetShapeDrawMode(ShapeDrawMode::Click)));
+                    self.hit_targets.push((r_drag, ControlAction::SetShapeDrawMode(ShapeDrawMode::Drag)));
                     ry += row_h;
 
                     for (label, on, act) in [

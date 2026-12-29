@@ -1,5 +1,6 @@
 use crate::capture::PhysRect;
-use crate::editor::annotation::{Annotation, AnnotationStore, PALETTE, StepStyle, ToolKind};
+use crate::config::ShapeDrawMode;
+use crate::editor::annotation::{Annotation, AnnotationStore, PALETTE, StepKind, StepStyle, ToolKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarAction {
@@ -19,7 +20,7 @@ pub enum ToolbarAction {
     ToggleMosaicBlur,
     SetEraserObjectMode(bool),
     SelectStepStyle(StepStyle),
-    ToggleStepLetters,
+    SelectStepKind(StepKind),
     ResetStepNumber,
 }
 
@@ -52,7 +53,7 @@ pub enum ButtonIcon {
     MosaicBlur,
     PaletteWheel,
     StepStyle(StepStyle),
-    StepLettersMode,
+    StepKindOption(StepKind),
     StepReset,
 }
 
@@ -78,6 +79,7 @@ pub struct ToolbarLayout {
     pub main_bar: PhysRect,
     pub style_bar: Option<PhysRect>,
     pub size_slider: Option<PhysRect>,
+    pub step_kind_group: Option<PhysRect>,
     pub color_picker: Option<ColorPickerLayout>,
     pub buttons: Vec<ToolbarButton>,
 }
@@ -107,6 +109,7 @@ pub fn compute_toolbar_layout(
     store: &AnnotationStore,
     show_cursor: bool,
     ocr_active: bool,
+    shape_draw_mode: ShapeDrawMode,
 ) -> ToolbarLayout {
     if selection.is_empty() {
         return ToolbarLayout::default();
@@ -119,11 +122,26 @@ pub fn compute_toolbar_layout(
     let gap = (2.0 * s).round() as i32;
     let div_w = (9.0 * s).round() as i32;
 
+    let (rect_tip, ellipse_tip, line_tip, arrow_tip) = match shape_draw_mode {
+        ShapeDrawMode::Click => (
+            "矩形（单击起点，再次单击完成）",
+            "椭圆（单击起点，再次单击完成）",
+            "直线（单击起点，再次单击完成，Shift 吸附 45°）",
+            "箭头（单击起点，再次单击完成，Shift 吸附 45°）",
+        ),
+        ShapeDrawMode::Drag => (
+            "矩形（按下拖动绘制）",
+            "椭圆（按下拖动绘制）",
+            "直线（按下拖动绘制，Shift 吸附 45°）",
+            "箭头（按下拖动绘制，Shift 吸附 45°）",
+        ),
+    };
+
     let tool_specs: &[(ButtonIcon, &str, ToolKind)] = &[
-        (ButtonIcon::Rect, "矩形（单击起点，再次单击完成）", ToolKind::Rect),
-        (ButtonIcon::Ellipse, "椭圆（单击起点，再次单击完成）", ToolKind::Ellipse),
-        (ButtonIcon::Line, "直线（单击起点，再次单击完成，Shift 吸附 45°）", ToolKind::Line),
-        (ButtonIcon::Arrow, "箭头（单击起点，再次单击完成，Shift 吸附 45°）", ToolKind::Arrow),
+        (ButtonIcon::Rect, rect_tip, ToolKind::Rect),
+        (ButtonIcon::Ellipse, ellipse_tip, ToolKind::Ellipse),
+        (ButtonIcon::Line, line_tip, ToolKind::Line),
+        (ButtonIcon::Arrow, arrow_tip, ToolKind::Arrow),
         (ButtonIcon::Polyline, "折线（单击加点，双击/Enter 结束，右键取消末段）", ToolKind::Polyline),
         (ButtonIcon::Pen, "画笔", ToolKind::Pen),
         (ButtonIcon::Highlighter, "荧光笔", ToolKind::Highlighter),
@@ -166,15 +184,15 @@ pub fn compute_toolbar_layout(
         .selected_index
         .and_then(|i| store.items.get(i))
         .and_then(|a| match a {
-            Annotation::StepNumber { style, letters, .. } => Some((*style, *letters)),
+            Annotation::StepNumber { style, kind, .. } => Some((*style, *kind)),
             _ => None,
         });
     let show_step_styles = store.active_tool == ToolKind::StepNumber
         || (store.active_tool == ToolKind::None && selected_step.is_some());
-    let (active_step_style, active_step_letters) = if store.active_tool == ToolKind::StepNumber {
-        (store.step_style, store.step_letters)
+    let (active_step_style, active_step_kind) = if store.active_tool == ToolKind::StepNumber {
+        (store.step_style, store.step_kind)
     } else {
-        selected_step.unwrap_or((store.step_style, store.step_letters))
+        selected_step.unwrap_or((store.step_style, store.step_kind))
     };
     let show_colors = !show_mosaic_mode && !show_eraser_mode;
     let show_size = !show_eraser_mode || !store.eraser_object_mode;
@@ -230,11 +248,13 @@ pub fn compute_toolbar_layout(
     }
 
     let mut size_slider = None;
+    let mut step_kind_group = None;
     let mut color_picker = None;
 
     let style_bar = if show_style {
         let st_top = main_bar.bottom + (4.0 * s).round() as i32;
         let sub_btn = (26.0 * s).round() as i32;
+        let seg_btn_w = (22.0 * s).round() as i32;
         let slider_w = (88.0 * s).round() as i32;
         let slider_pad = (4.0 * s).round() as i32;
         let left_w = if show_size {
@@ -242,9 +262,12 @@ pub fn compute_toolbar_layout(
         } else {
             0
         };
-        let step_extra = 1 + usize::from(store.active_tool == ToolKind::StepNumber);
+        let step_kind_w = (StepKind::ALL.len() as i32) * seg_btn_w;
+        let show_step_reset = store.active_tool == ToolKind::StepNumber;
         let step_w = if show_step_styles {
-            ((StepStyle::ALL.len() + step_extra) as i32) * (sub_btn + gap) - gap
+            (StepStyle::ALL.len() as i32) * (sub_btn + gap)
+                + step_kind_w
+                + if show_step_reset { gap + sub_btn } else { 0 }
         } else {
             0
         };
@@ -301,35 +324,31 @@ pub fn compute_toolbar_layout(
                 });
                 sx += sub_btn + gap;
             }
-            buttons.push(ToolbarButton {
-                rect: PhysRect::new(sx, sy, sx + sub_btn, sy + sub_btn),
-                icon: ButtonIcon::StepLettersMode,
-                tooltip: if active_step_letters {
-                    "字母序号 (A, B, C) — 点击切回数字"
-                } else {
-                    "数字序号 (1, 2, 3) — 点击切换字母"
-                },
-                action: ToolbarAction::ToggleStepLetters,
-                active: active_step_letters,
-                accent: false,
-            });
-            sx += sub_btn + gap;
-            if store.active_tool == ToolKind::StepNumber {
+            step_kind_group = Some(PhysRect::new(sx, sy, sx + step_kind_w, sy + sub_btn));
+            for kind in StepKind::ALL {
+                buttons.push(ToolbarButton {
+                    rect: PhysRect::new(sx, sy, sx + seg_btn_w, sy + sub_btn),
+                    icon: ButtonIcon::StepKindOption(kind),
+                    tooltip: kind.label(),
+                    action: ToolbarAction::SelectStepKind(kind),
+                    active: active_step_kind == kind,
+                    accent: false,
+                });
+                sx += seg_btn_w;
+            }
+            if show_step_reset {
+                sx += gap;
                 buttons.push(ToolbarButton {
                     rect: PhysRect::new(sx, sy, sx + sub_btn, sy + sub_btn),
                     icon: ButtonIcon::StepReset,
-                    tooltip: if active_step_letters {
-                        "重置序号从 A 开始"
-                    } else {
-                        "重置序号从 1 开始"
-                    },
+                    tooltip: active_step_kind.reset_label(),
                     action: ToolbarAction::ResetStepNumber,
                     active: false,
                     accent: false,
                 });
-                sx += sub_btn + gap;
+                sx += sub_btn;
             }
-            sx += mid_div - gap;
+            sx += mid_div;
         }
 
         if show_colors {
@@ -448,17 +467,20 @@ pub fn compute_toolbar_layout(
         main_bar,
         style_bar,
         size_slider,
+        step_kind_group,
         color_picker,
         buttons,
     }
 }
 
-/// Returns the cursor-adjacent hint text for click-to-place drafts, aligned with toolbar tooltips.
-pub fn draft_cursor_hint(draft: &Annotation) -> Option<&'static str> {
-    match draft {
-        Annotation::Rect { .. } | Annotation::Ellipse { .. } => Some("再次单击完成"),
-        Annotation::Line { .. } | Annotation::Arrow { .. } => Some("再次单击完成，Shift 吸附 45°"),
-        Annotation::Polyline { .. } => Some("单击加点，双击/Enter 结束，右键取消末段"),
+/// Returns the cursor-adjacent hint text for active drafts, aligned with toolbar tooltips.
+pub fn draft_cursor_hint(draft: &Annotation, shape_draw_mode: ShapeDrawMode) -> Option<&'static str> {
+    match (draft, shape_draw_mode) {
+        (Annotation::Rect { .. } | Annotation::Ellipse { .. }, ShapeDrawMode::Click) => Some("再次单击完成"),
+        (Annotation::Rect { .. } | Annotation::Ellipse { .. }, ShapeDrawMode::Drag) => Some("松开完成"),
+        (Annotation::Line { .. } | Annotation::Arrow { .. }, ShapeDrawMode::Click) => Some("再次单击完成，Shift 吸附 45°"),
+        (Annotation::Line { .. } | Annotation::Arrow { .. }, ShapeDrawMode::Drag) => Some("松开完成，Shift 吸附 45°"),
+        (Annotation::Polyline { .. }, _) => Some("单击加点，双击/Enter 结束，右键取消末段"),
         _ => None,
     }
 }
@@ -478,12 +500,17 @@ mod tests {
         let polyline = Annotation::Polyline { points: vec![(0.0, 0.0), (10.0, 10.0)], color, width: 2.0 };
         let pen = Annotation::Freehand { points: vec![(0.0, 0.0)], color, width: 2.0, is_highlighter: false };
 
-        assert_eq!(draft_cursor_hint(&rect), Some("再次单击完成"));
-        assert_eq!(draft_cursor_hint(&ellipse), Some("再次单击完成"));
-        assert_eq!(draft_cursor_hint(&line), Some("再次单击完成，Shift 吸附 45°"));
-        assert_eq!(draft_cursor_hint(&arrow), Some("再次单击完成，Shift 吸附 45°"));
-        assert_eq!(draft_cursor_hint(&polyline), Some("单击加点，双击/Enter 结束，右键取消末段"));
-        assert_eq!(draft_cursor_hint(&pen), None);
+        assert_eq!(draft_cursor_hint(&rect, ShapeDrawMode::Click), Some("再次单击完成"));
+        assert_eq!(draft_cursor_hint(&ellipse, ShapeDrawMode::Click), Some("再次单击完成"));
+        assert_eq!(draft_cursor_hint(&line, ShapeDrawMode::Click), Some("再次单击完成，Shift 吸附 45°"));
+        assert_eq!(draft_cursor_hint(&arrow, ShapeDrawMode::Click), Some("再次单击完成，Shift 吸附 45°"));
+        assert_eq!(draft_cursor_hint(&rect, ShapeDrawMode::Drag), Some("松开完成"));
+        assert_eq!(draft_cursor_hint(&ellipse, ShapeDrawMode::Drag), Some("松开完成"));
+        assert_eq!(draft_cursor_hint(&line, ShapeDrawMode::Drag), Some("松开完成，Shift 吸附 45°"));
+        assert_eq!(draft_cursor_hint(&arrow, ShapeDrawMode::Drag), Some("松开完成，Shift 吸附 45°"));
+        assert_eq!(draft_cursor_hint(&polyline, ShapeDrawMode::Click), Some("单击加点，双击/Enter 结束，右键取消末段"));
+        assert_eq!(draft_cursor_hint(&polyline, ShapeDrawMode::Drag), Some("单击加点，双击/Enter 结束，右键取消末段"));
+        assert_eq!(draft_cursor_hint(&pen, ShapeDrawMode::Click), None);
     }
 
     #[test]
@@ -493,11 +520,11 @@ mod tests {
         let mut store = AnnotationStore::default();
         store.select_tool(ToolKind::Pen);
 
-        let before = compute_toolbar_layout(sel, mon, 1.0, &store, false, false);
+        let before = compute_toolbar_layout(sel, mon, 1.0, &store, false, false, ShapeDrawMode::Click);
         assert!(!before.buttons.iter().any(|b| b.icon == ButtonIcon::CustomSwatch));
 
         store.set_hsv_color(200.0, 0.8, 0.9);
-        let after_pick = compute_toolbar_layout(sel, mon, 1.0, &store, false, false);
+        let after_pick = compute_toolbar_layout(sel, mon, 1.0, &store, false, false, ShapeDrawMode::Click);
         let custom_btn = after_pick
             .buttons
             .iter()
@@ -515,7 +542,7 @@ mod tests {
 
         let picked = store.current_color();
         store.set_preset_color(0);
-        let after_preset = compute_toolbar_layout(sel, mon, 1.0, &store, false, false);
+        let after_preset = compute_toolbar_layout(sel, mon, 1.0, &store, false, false, ShapeDrawMode::Click);
         let custom_btn = after_preset
             .buttons
             .iter()

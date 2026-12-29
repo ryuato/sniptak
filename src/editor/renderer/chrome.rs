@@ -5,7 +5,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::core::Result;
 
 use crate::capture::PhysRect;
-use crate::editor::annotation::{AnnotationStore, hsv_to_rgba};
+use crate::editor::annotation::{Annotation, AnnotationStore, ToolKind, hsv_to_rgba};
 use crate::editor::toolbar::{ButtonIcon, ColorPickerLayout, ToolbarAction, ToolbarLayout};
 use crate::gpu::GpuContext;
 
@@ -41,6 +41,25 @@ pub(super) fn draw_toolbar(
         if let Some(st) = tb.style_bar {
             draw_panel(st);
         }
+        if let Some(grp) = tb.step_kind_group {
+            let seg_bg = solid_brush(ctx, 1.0, 1.0, 1.0, 0.08)?;
+            let g = rr(phys_to_d2d(grp), 5.0 * s);
+            ctx.FillRoundedRectangle(&g, &seg_bg);
+            ctx.DrawRoundedRectangle(&g, &panel_border, 1.0, None);
+        }
+
+        let active_step_kind = if store.active_tool == ToolKind::StepNumber {
+            store.step_kind
+        } else {
+            store
+                .selected_index
+                .and_then(|i| store.items.get(i))
+                .and_then(|a| match a {
+                    Annotation::StepNumber { kind, .. } => Some(*kind),
+                    _ => None,
+                })
+                .unwrap_or(store.step_kind)
+        };
 
         for (idx, btn) in tb.buttons.iter().enumerate() {
             let r = phys_to_d2d(btn.rect);
@@ -64,7 +83,7 @@ pub(super) fn draw_toolbar(
                 btn.active,
                 store.active_color,
                 store.custom_color,
-                store.step_letters,
+                active_step_kind,
                 &fg,
                 s,
             )?;
@@ -95,11 +114,11 @@ pub(super) fn draw_toolbar(
             && !btn.tooltip.is_empty()
         {
             let step_preview = match btn.action {
-                ToolbarAction::SelectStepStyle(st) => Some((st, store.step_letters)),
-                ToolbarAction::ToggleStepLetters => Some((store.step_style, !store.step_letters)),
+                ToolbarAction::SelectStepStyle(st) => Some((st, active_step_kind)),
+                ToolbarAction::SelectStepKind(kind) => Some((store.step_style, kind)),
                 _ => None,
             };
-            if let Some((preview_style, preview_letters)) = step_preview {
+            if let Some((preview_style, preview_kind)) = step_preview {
                 let preview_r = (store.current_stroke_width() * 0.5).clamp(8.0, 32.0);
                 let pad_x = 10.0 * s;
                 let pad_y = 7.0 * s;
@@ -126,7 +145,7 @@ pub(super) fn draw_toolbar(
                     store.current_color(),
                     preview_r,
                     preview_style,
-                    preview_letters,
+                    preview_kind,
                     1.0,
                 )?;
                 let tip_fmt = create_text_format(gpu, "Microsoft YaHei UI", 11.5 * s, false, true)?;

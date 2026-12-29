@@ -4,7 +4,10 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect};
+use windows::Win32::Graphics::Gdi::{
+    BI_BITFIELDS, BITMAPINFO, BITMAPV5HEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteObject, InvalidateRect, ScreenToClient, ValidateRect,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
@@ -19,18 +22,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetCursorPos, GetMessageW, GetWindowLongW, GetWindowRect, GWL_EXSTYLE, GWL_STYLE,
-    HTCAPTION, HTCLIENT, HWND_MESSAGE, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM,
-    IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, MINMAXINFO, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
-    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR,
-    WM_CLOSE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    CW_USEDEFAULT, CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongW, GetWindowRect,
+    GWL_EXSTYLE, GWL_STYLE, HCURSOR, HICON, HTCAPTION, HTCLIENT, HWND_MESSAGE, HWND_TOPMOST,
+    ICONINFO, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW, MINMAXINFO, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -90,6 +94,98 @@ pub enum CursorIcon {
     NsResize,
     EwResize,
     Blank,
+    Custom(isize),
+}
+
+pub struct OwnedCursor(HCURSOR);
+
+impl OwnedCursor {
+    pub fn icon(&self) -> CursorIcon {
+        CursorIcon::Custom(self.0.0 as isize)
+    }
+}
+
+impl Drop for OwnedCursor {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = DestroyIcon(HICON(self.0.0));
+            }
+        }
+    }
+}
+
+/// Creates a native 32-bit ARGB hardware cursor from premultiplied BGRA pixels.
+pub fn create_argb_cursor(
+    width: u32,
+    height: u32,
+    hotspot_x: u32,
+    hotspot_y: u32,
+    pbgra: &[u8],
+) -> Option<OwnedCursor> {
+    let pixel_bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if width == 0 || height == 0 || pbgra.len() < pixel_bytes {
+        return None;
+    }
+    let header = BITMAPV5HEADER {
+        bV5Size: std::mem::size_of::<BITMAPV5HEADER>() as u32,
+        bV5Width: width as i32,
+        bV5Height: -(height as i32),
+        bV5Planes: 1,
+        bV5BitCount: 32,
+        bV5Compression: BI_BITFIELDS,
+        bV5RedMask: 0x00FF_0000,
+        bV5GreenMask: 0x0000_FF00,
+        bV5BlueMask: 0x0000_00FF,
+        bV5AlphaMask: 0xFF00_0000,
+        ..Default::default()
+    };
+    unsafe {
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let color_bmp = CreateDIBSection(
+            None,
+            &header as *const BITMAPV5HEADER as *const BITMAPINFO,
+            DIB_RGB_COLORS,
+            &mut bits,
+            None,
+            0,
+        )
+        .ok()?;
+        if bits.is_null() {
+            let _ = DeleteObject(color_bmp.into());
+            return None;
+        }
+        let dst_slice = std::slice::from_raw_parts_mut(bits as *mut u8, pixel_bytes);
+        for (dst, src) in dst_slice.chunks_exact_mut(4).zip(pbgra[..pixel_bytes].chunks_exact(4)) {
+            let a = src[3] as u32;
+            if a == 0 {
+                dst.copy_from_slice(&[0, 0, 0, 0]);
+            } else if a == 255 {
+                dst.copy_from_slice(src);
+            } else {
+                dst[0] = ((src[0] as u32 * 255 + a / 2) / a).min(255) as u8;
+                dst[1] = ((src[1] as u32 * 255 + a / 2) / a).min(255) as u8;
+                dst[2] = ((src[2] as u32 * 255 + a / 2) / a).min(255) as u8;
+                dst[3] = a as u8;
+            }
+        }
+        let mask_bmp = CreateBitmap(width as i32, height as i32, 1, 1, None);
+        if mask_bmp.0.is_null() {
+            let _ = DeleteObject(color_bmp.into());
+            return None;
+        }
+        let info = ICONINFO {
+            fIcon: false.into(),
+            xHotspot: hotspot_x,
+            yHotspot: hotspot_y,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let icon = CreateIconIndirect(&info).ok();
+        let _ = DeleteObject(mask_bmp.into());
+        let _ = DeleteObject(color_bmp.into());
+        icon.map(|h| OwnedCursor(HCURSOR(h.0)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -794,6 +890,10 @@ fn apply_hcursor(cursor: CursorIcon) {
             SetCursor(None);
             return;
         }
+        if let CursorIcon::Custom(raw) = cursor {
+            SetCursor(Some(HCURSOR(raw as *mut c_void)));
+            return;
+        }
         let id = match cursor {
             CursorIcon::Default => IDC_ARROW,
             CursorIcon::Crosshair => IDC_CROSS,
@@ -804,7 +904,7 @@ fn apply_hcursor(cursor: CursorIcon) {
             CursorIcon::NeswResize => IDC_SIZENESW,
             CursorIcon::NsResize => IDC_SIZENS,
             CursorIcon::EwResize => IDC_SIZEWE,
-            CursorIcon::Blank => unreachable!(),
+            CursorIcon::Blank | CursorIcon::Custom(_) => unreachable!(),
         };
         if let Ok(hcur) = LoadCursorW(None, id) {
             SetCursor(Some(hcur));
